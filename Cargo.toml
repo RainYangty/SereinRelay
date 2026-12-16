@@ -1,0 +1,32 @@
+[package]
+name = "serein-relay"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-low-latency multi-protocol media stream relay server"
+license = "MIT"
+
+[lib]
+name = "serein_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "serein-relay"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+parking_lot = "0.12"
+socket2 = "0.6"
+url = "2"
+base64 = "0.22"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,54 @@
+{
+  "log_level": "info",
+  "rtsp": {
+    "enabled": true,
+    "listen_addr": "0.0.0.0:8554",
+    "udp_port_range": [20000, 29999],
+    "tcp_nodelay": true,
+    "read_timeout_secs": 30,
+    "write_timeout_secs": 10,
+    "socket_recv_buf_bytes": 2097152,
+    "socket_send_buf_bytes": 2097152,
+    "publish_auth": null
+  },
+  "hub": {
+    "ring_capacity": 256,
+    "gop_cache": true,
+    "max_gop_cache_packets": 128,
+    "max_packet_age_ms": 500
+  },
+  "stats": {
+    "enabled": true,
+    "listen_addr": "127.0.0.1:9090"
+  },
+  "relay": {
+    "push_rules": [
+      {
+        "source_pattern": "/live/*",
+        "targets": [
+          {
+            "url": "rtsp://127.0.0.1:8555/live/{stream_name}",
+            "transport": "tcp",
+            "reconnect_initial_ms": 500,
+            "reconnect_max_ms": 10000
+          },
+          {
+            "url": "rtsp://127.0.0.1:8556/live/{stream_name}",
+            "transport": "udp",
+            "reconnect_initial_ms": 500,
+            "reconnect_max_ms": 10000
+          }
+        ]
+      }
+    ],
+    "pull_sources": [
+      {
+        "stream_path": "/camera/cam1",
+        "url": "rtsp://192.168.1.100:554/stream1",
+        "transport": "tcp",
+        "reconnect_initial_ms": 1000,
+        "reconnect_max_ms": 15000
+      }
+    ]
+  }
+}
