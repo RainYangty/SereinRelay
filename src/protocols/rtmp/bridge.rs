@@ -19,8 +19,8 @@ use crate::core::media::{
     CodecKind, MediaKind, MediaPacket, PacketKind, StreamDescriptor, TrackInfo,
 };
 use crate::protocols::rtmp::flv::{
-    build_avcc_from_sps_pps, build_hvcc_from_vps_sps_pps, parse_audio_tag, parse_avcc_sps_pps,
-    parse_hvcc_vps_sps_pps, parse_video_tag,
+    build_avcc_from_sps_pps, build_hvcc_from_vps_sps_pps, build_opus_head, parse_audio_tag,
+    parse_avcc_sps_pps, parse_hvcc_vps_sps_pps, parse_opus_head, parse_video_tag,
 };
 
 /// Maximum RTP payload size before fragmenting a NAL unit.
@@ -392,6 +392,7 @@ impl FlvToRtpConverter {
             CodecKind::H264 => convert_video_to_rtp(packet, &mut self.tracks[idx], false),
             CodecKind::H265 => convert_video_to_rtp(packet, &mut self.tracks[idx], true),
             CodecKind::Aac => convert_aac_to_rtp(packet, &mut self.tracks[idx]),
+            CodecKind::Opus => convert_opus_to_rtp(packet, &mut self.tracks[idx]),
             _ => Vec::new(),
         }
     }
@@ -552,6 +553,48 @@ fn convert_aac_to_rtp(packet: &MediaPacket, track: &mut FlvToRtpTrack) -> Vec<Me
         seq,
         timestamp,
         true,
+        false,
+        false,
+        payload,
+    );
+    mp.received_at = packet.received_at;
+    vec![mp]
+}
+
+/// RFC 7587 Opus over RTP: raw Opus packet bytes directly after the RTP
+/// header (no AU header), 48 kHz timestamp, marker bit unset.
+fn convert_opus_to_rtp(packet: &MediaPacket, track: &mut FlvToRtpTrack) -> Vec<MediaPacket> {
+    let Some(info) = parse_audio_tag(&packet.payload) else {
+        return Vec::new();
+    };
+    // Enhanced RTMP config / auxiliary control packets (SequenceStart,
+    // SequenceEnd, MultichannelConfig) are never emitted as RTP audio.
+    if info.is_config || (info.is_enhanced && info.packet_type != 1) {
+        return Vec::new();
+    }
+    let data = info.data(&packet.payload);
+    if data.is_empty() {
+        return Vec::new();
+    }
+
+    let timestamp = audio_rtp_timestamp(packet.timestamp, 48_000);
+    let seq = track.seq;
+    track.seq = track.seq.wrapping_add(1);
+    let payload = build_rtp_payload(
+        track.payload_type,
+        seq,
+        timestamp,
+        track.ssrc,
+        false,
+        data,
+    );
+    let mut mp = MediaPacket::new(
+        packet.track_id,
+        PacketKind::Rtp,
+        track.payload_type,
+        seq,
+        timestamp,
+        false,
         false,
         false,
         payload,
@@ -992,10 +1035,40 @@ impl AacState {
     }
 }
 
+struct OpusState {
+    opus_head: Vec<u8>,
+}
+
+impl OpusState {
+    fn config_payload(&self) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(5 + self.opus_head.len());
+        payload.extend_from_slice(&[0x90, b'O', b'p', b'u', b's']);
+        payload.extend_from_slice(&self.opus_head);
+        payload
+    }
+
+    fn handle(&self, payload: &[u8], ts_ms: u32) -> Vec<FlvFrame> {
+        if payload.is_empty() {
+            return Vec::new();
+        }
+        let mut flv = Vec::with_capacity(5 + payload.len());
+        flv.extend_from_slice(&[0x91, b'O', b'p', b'u', b's']);
+        flv.extend_from_slice(payload);
+        vec![FlvFrame {
+            is_video: false,
+            is_config: false,
+            is_keyframe: false,
+            timestamp_ms: ts_ms,
+            payload: Bytes::from(flv),
+        }]
+    }
+}
+
 enum CodecState {
     H264(H264State),
     H265(H265State),
     Aac(AacState),
+    Opus(OpusState),
     Other,
 }
 
@@ -1013,6 +1086,7 @@ impl RtpToFlvTrack {
             CodecState::H264(h) => h.config_payload(),
             CodecState::H265(h) => h.config_payload(),
             CodecState::Aac(a) => a.config_payload(),
+            CodecState::Opus(o) => Some(o.config_payload()),
             CodecState::Other => None,
         }?;
         self.seq_emitted.store(true, Ordering::Relaxed);
@@ -1037,6 +1111,7 @@ impl RtpToFlvTrack {
             CodecState::H264(h) => h.handle(payload, rtp_ts, ts_ms, marker, &self.seq_emitted),
             CodecState::H265(h) => h.handle(payload, rtp_ts, ts_ms, marker, &self.seq_emitted),
             CodecState::Aac(a) => a.handle(payload, ts_ms),
+            CodecState::Opus(o) => o.handle(payload, ts_ms),
             CodecState::Other => Vec::new(),
         }
     }
@@ -1107,6 +1182,17 @@ impl RtpToFlvConverter {
                 CodecKind::Aac => {
                     let asc = aac_asc_from_track(track);
                     (CodecState::Aac(AacState { asc }), 4)
+                }
+                CodecKind::Opus => {
+                    let opus_head = track
+                        .codec_config
+                        .as_deref()
+                        .filter(|cfg| parse_opus_head(cfg).is_some())
+                        .map(|cfg| cfg.to_vec())
+                        .unwrap_or_else(|| {
+                            build_opus_head(track.channels.unwrap_or(2), 48_000)
+                        });
+                    (CodecState::Opus(OpusState { opus_head }), 4)
                 }
                 _ => (CodecState::Other, 4),
             };
@@ -1192,7 +1278,7 @@ mod tests {
 
     use crate::core::media::ProtocolKind;
     use crate::protocols::rtmp::flv::{
-        build_h264_track, build_h265_track, build_aac_track,
+        build_aac_track, build_h264_track, build_h265_track, build_opus_track,
     };
 
     fn descriptor(tracks: Vec<TrackInfo>) -> StreamDescriptor {
@@ -1450,6 +1536,122 @@ mod tests {
         let frames = to_flv.convert(&rtp_packets[0]);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].timestamp_ms, 1000);
+    }
+
+    #[test]
+    fn opus_enhanced_rtmp_round_trip() {
+        let opus_head = build_opus_head(2, 48_000);
+        let desc = descriptor(vec![build_opus_track(1, &opus_head).unwrap()]);
+        let mut to_rtp = FlvToRtpConverter::new(&desc);
+        let mut to_flv = RtpToFlvConverter::new(&desc);
+
+        // SequenceStart (0x90) is config: never emitted as RTP.
+        let mut seq_start = vec![0x90, b'O', b'p', b'u', b's'];
+        seq_start.extend_from_slice(&opus_head);
+        let packet = raw_access_unit(1, 0, false, true, Bytes::from(seq_start));
+        assert!(to_rtp.convert(&packet).is_empty());
+
+        // MultichannelConfig (0x94) and SequenceEnd (0x92) also produce no RTP.
+        let packet = raw_access_unit(
+            1,
+            0,
+            false,
+            true,
+            Bytes::from_static(&[0x94, b'O', b'p', b'u', b's', 0x00, 0x02]),
+        );
+        assert!(to_rtp.convert(&packet).is_empty());
+        let packet = raw_access_unit(
+            1,
+            0,
+            false,
+            false,
+            Bytes::from_static(&[0x92, b'O', b'p', b'u', b's']),
+        );
+        assert!(to_rtp.convert(&packet).is_empty());
+
+        // CodedFrames (0x91) at 40 ms -> RFC 7587 RTP with raw Opus payload.
+        let raw_opus: &[u8] = &[0xF8, 0xFF, 0xFE];
+        let mut coded = vec![0x91, b'O', b'p', b'u', b's'];
+        coded.extend_from_slice(raw_opus);
+        let packet = raw_access_unit(1, 40, false, false, Bytes::from(coded));
+        let rtp_packets = to_rtp.convert(&packet);
+        assert_eq!(rtp_packets.len(), 1);
+        let rtp = &rtp_packets[0];
+        assert_eq!(rtp.kind, PacketKind::Rtp);
+        assert_eq!(rtp.track_id, 1);
+        assert_eq!(rtp.payload_type, 97);
+        assert_eq!(rtp.timestamp, 1920, "40 ms at 48 kHz");
+        assert!(!rtp.marker, "RFC 7587 marker must be unset");
+        assert_eq!(rtp.payload[1] & 0x80, 0, "RTP header marker bit unset");
+        assert_eq!(rtp.payload[1] & 0x7F, 97);
+        let body = rtp_payload_slice(&rtp.payload).unwrap();
+        assert_eq!(body, raw_opus);
+
+        // Initial config frame: Enhanced RTMP SequenceStart with OpusHead.
+        let initial = to_flv.initial_config_frames();
+        assert_eq!(initial.len(), 1);
+        assert!(!initial[0].is_video);
+        assert!(initial[0].is_config);
+        assert_eq!(initial[0].timestamp_ms, 0);
+        assert_eq!(&initial[0].payload[..5], &[0x90, b'O', b'p', b'u', b's']);
+        assert_eq!(&initial[0].payload[5..], opus_head.as_slice());
+
+        // RTP -> Enhanced RTMP CodedFrames with identical raw Opus bytes.
+        // The first packet anchors the relative timestamp (0 ms).
+        let frames = to_flv.convert(rtp);
+        assert_eq!(frames.len(), 1);
+        assert!(!frames[0].is_video);
+        assert!(!frames[0].is_config);
+        assert_eq!(frames[0].timestamp_ms, 0);
+        assert_eq!(&frames[0].payload[..5], &[0x91, b'O', b'p', b'u', b's']);
+        assert_eq!(&frames[0].payload[5..], raw_opus);
+
+        // Second packet 40 ms later maps through the 48 kHz RTP clock.
+        let raw_opus2: &[u8] = &[0x78, 0x01, 0x02];
+        let mut coded2 = vec![0x91, b'O', b'p', b'u', b's'];
+        coded2.extend_from_slice(raw_opus2);
+        let packet = raw_access_unit(1, 80, false, false, Bytes::from(coded2));
+        let rtp_packets = to_rtp.convert(&packet);
+        assert_eq!(rtp_packets[0].timestamp, 3840, "80 ms at 48 kHz");
+        let frames = to_flv.convert(&rtp_packets[0]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].timestamp_ms, 40);
+        assert_eq!(&frames[0].payload[5..], raw_opus2);
+    }
+
+    #[test]
+    fn legacy_flv_opus_to_rtp() {
+        let opus_head = build_opus_head(2, 48_000);
+        let desc = descriptor(vec![build_opus_track(1, &opus_head).unwrap()]);
+        let mut to_rtp = FlvToRtpConverter::new(&desc);
+
+        let raw_opus: &[u8] = &[0x78, 0x01, 0x02];
+        let mut tag = vec![0xD0]; // sound_format 13 (legacy FLV Opus)
+        tag.extend_from_slice(raw_opus);
+        let packet = raw_access_unit(1, 20, false, false, Bytes::from(tag));
+        let rtp_packets = to_rtp.convert(&packet);
+        assert_eq!(rtp_packets.len(), 1);
+        let rtp = &rtp_packets[0];
+        assert_eq!(rtp.payload_type, 97);
+        assert_eq!(rtp.timestamp, 960, "20 ms at 48 kHz");
+        assert!(!rtp.marker);
+        assert_eq!(rtp_payload_slice(&rtp.payload).unwrap(), raw_opus);
+    }
+
+    #[test]
+    fn opus_rtp_to_flv_falls_back_to_default_opus_head() {
+        // Descriptor without codec_config (e.g. parsed RTSP SDP): synthesize a
+        // stereo OpusHead for the SequenceStart frame.
+        let mut track = build_opus_track(1, &build_opus_head(2, 48_000)).unwrap();
+        track.codec_config = None;
+        let desc = descriptor(vec![track]);
+        let to_flv = RtpToFlvConverter::new(&desc);
+        let initial = to_flv.initial_config_frames();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(&initial[0].payload[..5], &[0x90, b'O', b'p', b'u', b's']);
+        let config = parse_opus_head(&initial[0].payload[5..]).unwrap();
+        assert_eq!(config.channels, 2);
+        assert_eq!(config.input_sample_rate, 48_000);
     }
 
     #[test]

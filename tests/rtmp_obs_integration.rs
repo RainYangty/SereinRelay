@@ -23,7 +23,7 @@ use serein_relay::protocols::rtmp::chunk::{
     client_handshake, msg_set_chunk_size, RtmpChunkReader, RtmpChunkWriter, RtmpMessage,
     MSG_AUDIO, MSG_CMD_AMF0, MSG_DATA_AMF0, MSG_SET_CHUNK_SIZE, MSG_VIDEO,
 };
-use serein_relay::protocols::rtmp::flv::build_avcc_from_sps_pps;
+use serein_relay::protocols::rtmp::flv::{build_avcc_from_sps_pps, build_opus_head};
 use serein_relay::protocols::rtmp::{
     RtmpProtocolFactory, RtmpPullSource, RtmpServer,
 };
@@ -223,6 +223,22 @@ fn p_frame_tag() -> Bytes {
 
 fn audio_raw_tag() -> Bytes {
     Bytes::from_static(&[0xAF, 0x01, 0x21, 0x22, 0x23, 0x24])
+}
+
+fn opus_sequence_start_tag(head: &[u8]) -> Bytes {
+    let mut payload = vec![0x90, b'O', b'p', b'u', b's'];
+    payload.extend_from_slice(head);
+    Bytes::from(payload)
+}
+
+fn opus_multichannel_config_tag() -> Bytes {
+    Bytes::from_static(&[0x94, b'O', b'p', b'u', b's', 0x00, 0x02])
+}
+
+fn opus_coded_frames_tag(raw: &[u8]) -> Bytes {
+    let mut payload = vec![0x91, b'O', b'p', b'u', b's'];
+    payload.extend_from_slice(raw);
+    Bytes::from(payload)
 }
 
 fn obs_metadata() -> Bytes {
@@ -571,7 +587,29 @@ async fn rtsp_request(
     }
 }
 
+const TEST_RTSP_AV_OPUS_SDP: &str = "v=0\r\n\
+o=- 0 0 IN IP4 127.0.0.1\r\n\
+s=SereinRelay RTMP Opus Bridge Test\r\n\
+c=IN IP4 127.0.0.1\r\n\
+t=0 0\r\n\
+m=video 0 RTP/AVP 96\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0IAKeKQFAe2AtwEBAaQeJEV,aM48gA==; profile-level-id=42C01E\r\n\
+a=control:trackID=0\r\n\
+m=audio 0 RTP/AVP 97\r\n\
+a=rtpmap:97 opus/48000/2\r\n\
+a=fmtp:97 minptime=10;useinbandfec=1;sprop-stereo=1\r\n\
+a=control:trackID=1\r\n";
+
 async fn connect_rtsp_av_publisher(addr: SocketAddr, path: &str) -> RtspAvPublisher {
+    connect_rtsp_publisher(addr, path, TEST_RTSP_AV_SDP).await
+}
+
+async fn connect_rtsp_opus_publisher(addr: SocketAddr, path: &str) -> RtspAvPublisher {
+    connect_rtsp_publisher(addr, path, TEST_RTSP_AV_OPUS_SDP).await
+}
+
+async fn connect_rtsp_publisher(addr: SocketAddr, path: &str, sdp: &'static str) -> RtspAvPublisher {
     let stream = TcpStream::connect(addr).await.expect("connect rtsp publisher");
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = RtspReader::new(read_half);
@@ -580,7 +618,7 @@ async fn connect_rtsp_av_publisher(addr: SocketAddr, path: &str) -> RtspAvPublis
 
     let announce = RtspRequest::new(RtspMethod::Announce, uri.clone(), 1)
         .with_header("Content-Type", "application/sdp")
-        .with_body(Bytes::from(TEST_RTSP_AV_SDP));
+        .with_body(Bytes::from(sdp));
     let response = rtsp_request(&mut write_half, &mut reader, announce).await;
     assert_eq!(response.status_code, 200, "ANNOUNCE failed: {response:?}");
 
@@ -638,6 +676,16 @@ fn rtsp_aac_rtp(seq: u16, timestamp: u32) -> Bytes {
     // AU-headers-length = 16 bits; AU-header = 13-bit size (4) + 3-bit index.
     rtp.extend_from_slice(&[0x00, 0x10, 0x00, 0x20]);
     rtp.extend_from_slice(&[0x21, 0x22, 0x23, 0x24]);
+    Bytes::from(rtp)
+}
+
+/// Build an RFC 7587 Opus RTP packet (raw Opus payload, no extra header).
+fn rtsp_opus_rtp(seq: u16, timestamp: u32, raw_opus: &[u8]) -> Bytes {
+    let mut rtp = vec![0x80u8, 97]; // marker bit unset per RFC 7587
+    rtp.extend_from_slice(&seq.to_be_bytes());
+    rtp.extend_from_slice(&timestamp.to_be_bytes());
+    rtp.extend_from_slice(&0x99AA_BBCCu32.to_be_bytes());
+    rtp.extend_from_slice(raw_opus);
     Bytes::from(rtp)
 }
 
@@ -1169,4 +1217,277 @@ async fn rtmp_publish_token_auth() {
     drop(unauthorized);
     drop(wrong);
     server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: OBS Enhanced RTMP H.264 + Opus -> RTMP pull + RTSP pull
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn obs_rtmp_h264_opus_cross_protocol_to_rtsp() {
+    let hub_a = Arc::new(StreamHub::new(test_hub_config()));
+    let hub_pull_rtmp = Arc::new(StreamHub::new(test_hub_config()));
+    let hub_pull_rtsp = Arc::new(StreamHub::new(test_hub_config()));
+    let rtmp_config = test_rtmp_config();
+    let rtsp_config = test_rtsp_config();
+
+    let rtmp_server_a = start_rtmp_server(hub_a.clone(), rtmp_config.clone()).await;
+    let rtsp_server_a = start_rtsp_server(hub_a.clone(), rtsp_config.clone()).await;
+
+    let mut obs = ObsPublisher::connect(rtmp_server_a.addr).await;
+    obs.handshake_connect(
+        "live",
+        &format!("rtmp://127.0.0.1:{}/live", rtmp_server_a.addr.port()),
+    )
+    .await;
+    obs.send_chunk_size(4096).await;
+    obs.create_stream().await;
+    obs.publish("cam1").await;
+
+    let opus_head = build_opus_head(2, 48_000);
+    let opus_seq = opus_sequence_start_tag(&opus_head);
+    let opus_multichannel = opus_multichannel_config_tag();
+    let raw_opus: &[u8] = &[0xF8, 0xFF, 0xFE];
+    let opus_coded = opus_coded_frames_tag(raw_opus);
+    let avcc = sample_avcc();
+
+    let metadata = encode_amf0(&[
+        Amf0Value::String("@setDataFrame".to_string()),
+        Amf0Value::String("onMetaData".to_string()),
+        Amf0Value::EcmaArray(vec![
+            ("width".to_string(), Amf0Value::Number(1920.0)),
+            ("height".to_string(), Amf0Value::Number(1080.0)),
+            ("videocodecid".to_string(), Amf0Value::Number(7.0)),
+            ("audiocodecid".to_string(), Amf0Value::Number(13.0)),
+        ]),
+    ]);
+    for (csid, ts, msg_type_id, payload) in [
+        (4u32, 0u32, MSG_DATA_AMF0, metadata),
+        (6, 0, MSG_VIDEO, avc_config_tag(&avcc)),
+        (4, 0, MSG_AUDIO, opus_seq.clone()),
+        (4, 0, MSG_AUDIO, opus_multichannel),
+        (6, 0, MSG_VIDEO, idr_tag()),
+        (4, 40, MSG_AUDIO, opus_coded.clone()),
+    ] {
+        obs.send(&RtmpMessage {
+            csid,
+            timestamp: ts,
+            msg_type_id,
+            msg_stream_id: obs.stream_id,
+            payload,
+        })
+        .await;
+    }
+
+    let desc_a = wait_for_stream(&hub_a, "/live/cam1", 2, Duration::from_secs(3)).await;
+    assert_eq!(desc_a.tracks[0].codec, CoreCodecKind::H264);
+    assert_eq!(desc_a.tracks[1].codec, CoreCodecKind::Opus);
+    assert_eq!(desc_a.tracks[1].clock_rate, 48_000);
+    let sdp_a = desc_a.raw_sdp.as_deref().unwrap();
+    assert!(sdp_a.contains("a=rtpmap:97 opus/48000/2\r\n"));
+    assert!(sdp_a.contains("a=fmtp:97 minptime=10;useinbandfec=1;sprop-stereo=1\r\n"));
+
+    // --- Pull via RTMP ---
+    let rtmp_pull_source = Arc::new(RtmpPullSource::with_config(
+        &PullSourceConfig {
+            stream_path: "/pull/cam1_rtmp".to_string(),
+            url: format!("rtmp://127.0.0.1:{}/live/cam1", rtmp_server_a.addr.port()),
+            transport: TransportPreference::Tcp,
+            reconnect_initial_ms: 50,
+            reconnect_max_ms: 200,
+        },
+        rtmp_config.clone(),
+    ));
+    let (rtmp_pull_shutdown, rtmp_pull_rx) = watch::channel(false);
+    let rtmp_pull_task = {
+        let hub = hub_pull_rtmp.clone();
+        tokio::spawn(async move {
+            rtmp_pull_source
+                .run(hub, "/pull/cam1_rtmp".to_string(), rtmp_pull_rx)
+                .await
+        })
+    };
+    let desc_rtmp =
+        wait_for_stream(&hub_pull_rtmp, "/pull/cam1_rtmp", 2, Duration::from_secs(5)).await;
+    assert_eq!(desc_rtmp.tracks[0].codec, CoreCodecKind::H264);
+    assert_eq!(desc_rtmp.tracks[1].codec, CoreCodecKind::Opus);
+    assert_eq!(desc_rtmp.tracks[1].clock_rate, 48_000);
+    wait_for_packets(&hub_pull_rtmp, "/pull/cam1_rtmp", 5, Duration::from_secs(5)).await;
+    let packets = collect_packets(&hub_pull_rtmp, "/pull/cam1_rtmp", 5, Duration::from_secs(3)).await;
+    assert!(
+        packets
+            .iter()
+            .any(|p| p.track_id == 1 && p.is_config && p.payload == opus_seq),
+        "RTMP pull must receive the Enhanced RTMP Opus SequenceStart"
+    );
+    assert!(
+        packets
+            .iter()
+            .any(|p| p.track_id == 1 && !p.is_config && p.payload == opus_coded),
+        "RTMP pull must receive the Enhanced RTMP Opus CodedFrames"
+    );
+
+    // --- Pull via RTSP (RFC 7587 Opus over RTP) ---
+    let rtsp_pull_source = Arc::new(RtspPullSource::with_config(
+        &PullSourceConfig {
+            stream_path: "/pull/cam1_rtsp".to_string(),
+            url: format!("rtsp://127.0.0.1:{}/live/cam1", rtsp_server_a.addr.port()),
+            transport: TransportPreference::Tcp,
+            reconnect_initial_ms: 50,
+            reconnect_max_ms: 200,
+        },
+        rtsp_config.clone(),
+    ));
+    let (rtsp_pull_shutdown, rtsp_pull_rx) = watch::channel(false);
+    let rtsp_pull_task = {
+        let hub = hub_pull_rtsp.clone();
+        tokio::spawn(async move {
+            rtsp_pull_source
+                .run(hub, "/pull/cam1_rtsp".to_string(), rtsp_pull_rx)
+                .await
+        })
+    };
+    let desc_rtsp =
+        wait_for_stream(&hub_pull_rtsp, "/pull/cam1_rtsp", 2, Duration::from_secs(5)).await;
+    let sdp_rtsp = desc_rtsp.raw_sdp.as_deref().unwrap();
+    assert!(sdp_rtsp.contains("a=rtpmap:97 opus/48000/2\r\n"));
+    assert_eq!(desc_rtsp.tracks[1].codec, CoreCodecKind::Opus);
+    assert_eq!(desc_rtsp.tracks[1].clock_rate, 48_000);
+    wait_for_packets(&hub_pull_rtsp, "/pull/cam1_rtsp", 4, Duration::from_secs(5)).await;
+    let rtp_packets =
+        collect_packets(&hub_pull_rtsp, "/pull/cam1_rtsp", 4, Duration::from_secs(3)).await;
+    let opus_rtp = rtp_packets
+        .iter()
+        .find(|p| p.kind == PacketKind::Rtp && p.payload_type == 97)
+        .expect("expected RFC 7587 Opus RTP packet on RTSP pull");
+    assert_eq!(rtp_payload_type(&opus_rtp.payload), 97);
+    assert_eq!(
+        opus_rtp.payload[1] & 0x80,
+        0,
+        "RFC 7587 RTP marker bit must be unset"
+    );
+    assert_eq!(rtp_body(&opus_rtp.payload), raw_opus);
+    assert_eq!(opus_rtp.timestamp, 40 * 48, "40 ms at 48 kHz");
+
+    let _ = rtmp_pull_shutdown.send(true);
+    timeout(Duration::from_secs(3), rtmp_pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = rtsp_pull_shutdown.send(true);
+    timeout(Duration::from_secs(3), rtsp_pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(obs);
+    rtmp_server_a.stop().await;
+    rtsp_server_a.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: RTSP H.264 + Opus (RFC 7587) -> RTMP pull (Enhanced RTMP Opus)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rtsp_h264_opus_cross_protocol_to_rtmp() {
+    let hub_a = Arc::new(StreamHub::new(test_hub_config()));
+    let hub_pull = Arc::new(StreamHub::new(test_hub_config()));
+    let rtmp_config = test_rtmp_config();
+    let rtsp_config = test_rtsp_config();
+
+    let rtsp_server_a = start_rtsp_server(hub_a.clone(), rtsp_config.clone()).await;
+    let rtmp_server_a = start_rtmp_server(hub_a.clone(), rtmp_config.clone()).await;
+
+    let mut publisher = connect_rtsp_opus_publisher(rtsp_server_a.addr, "/live/cam1").await;
+    let desc_a = wait_for_stream(&hub_a, "/live/cam1", 2, Duration::from_secs(3)).await;
+    assert_eq!(desc_a.tracks[0].codec, CoreCodecKind::H264);
+    assert_eq!(desc_a.tracks[1].codec, CoreCodecKind::Opus);
+    assert_eq!(desc_a.tracks[1].clock_rate, 48_000);
+    assert_eq!(desc_a.tracks[1].channels, Some(2));
+    assert!(desc_a
+        .raw_sdp
+        .as_deref()
+        .unwrap()
+        .contains("a=rtpmap:97 opus/48000/2\r\n"));
+
+    let pull_source = Arc::new(RtmpPullSource::with_config(
+        &PullSourceConfig {
+            stream_path: "/pull/cam1".to_string(),
+            url: format!("rtmp://127.0.0.1:{}/live/cam1", rtmp_server_a.addr.port()),
+            transport: TransportPreference::Tcp,
+            reconnect_initial_ms: 50,
+            reconnect_max_ms: 200,
+        },
+        rtmp_config.clone(),
+    ));
+    let (pull_shutdown, pull_rx) = watch::channel(false);
+    let pull_task = {
+        let hub = hub_pull.clone();
+        tokio::spawn(async move { pull_source.run(hub, "/pull/cam1".to_string(), pull_rx).await })
+    };
+
+    let desc_pull = wait_for_stream(&hub_pull, "/pull/cam1", 2, Duration::from_secs(5)).await;
+    assert_eq!(desc_pull.tracks[0].codec, CoreCodecKind::H264);
+    assert_eq!(desc_pull.tracks[1].codec, CoreCodecKind::Opus);
+    assert_eq!(desc_pull.tracks[1].clock_rate, 48_000);
+    assert!(desc_pull
+        .raw_sdp
+        .as_deref()
+        .unwrap()
+        .contains("a=rtpmap:97 opus/48000/2\r\n"));
+
+    let raw_opus_1: &[u8] = &[0xF8, 0xFF, 0xFE];
+    let raw_opus_2: &[u8] = &[0x78, 0x01, 0x02, 0x03];
+    publisher.send_rtp(0, &rtsp_h264_idr_rtp(1, 0)).await;
+    publisher.send_rtp(2, &rtsp_opus_rtp(1, 0, raw_opus_1)).await;
+    publisher
+        .send_rtp(2, &rtsp_opus_rtp(2, 40 * 48, raw_opus_2))
+        .await;
+
+    wait_for_packets(&hub_pull, "/pull/cam1", 5, Duration::from_secs(5)).await;
+    let packets = collect_packets(&hub_pull, "/pull/cam1", 5, Duration::from_secs(3)).await;
+    let expected_head = build_opus_head(2, 48_000);
+    let expected_seq = opus_sequence_start_tag(&expected_head);
+    assert!(
+        packets
+            .iter()
+            .any(|p| p.track_id == 1 && p.is_config && p.payload == expected_seq),
+        "RTMP pull must receive Enhanced RTMP 0x90 Opus SequenceStart with OpusHead"
+    );
+    assert!(
+        packets.iter().any(|p| {
+            p.track_id == 1
+                && !p.is_config
+                && p.payload == opus_coded_frames_tag(raw_opus_1)
+                && p.timestamp == 0
+        }),
+        "RTMP pull must receive Enhanced RTMP 0x91 Opus CodedFrames (first packet)"
+    );
+    assert!(
+        packets.iter().any(|p| {
+            p.track_id == 1
+                && !p.is_config
+                && p.payload == opus_coded_frames_tag(raw_opus_2)
+                && p.timestamp == 40
+        }),
+        "RTMP pull must receive Enhanced RTMP 0x91 Opus CodedFrames (second packet)"
+    );
+    assert!(
+        packets
+            .iter()
+            .any(|p| p.track_id == 0 && p.payload.len() >= 2 && &p.payload[..2] == &[0x17, 0x01]),
+        "RTMP pull must receive converted H.264 video"
+    );
+
+    let _ = pull_shutdown.send(true);
+    timeout(Duration::from_secs(3), pull_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(publisher);
+    rtsp_server_a.stop().await;
+    rtmp_server_a.stop().await;
 }

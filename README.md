@@ -130,7 +130,7 @@ OBS -> **设置** -> **输出 (Output)** -> **输出模式：高级 (Advanced)**
 - 调优 (Tune)：`zerolatency`（关键：关闭前瞻与 B 帧缓冲）。
 - 配置 (Profile)：`high` 或 `main`。
 - **B 帧 (B-frames)：`0`**（超低延迟场景务必关闭，避免重排延迟）。
-- 音频：AAC，44.1kHz / 48kHz，立体声即可。
+- 音频：AAC（44.1kHz / 48kHz，立体声）或 **Opus**（OBS 30+ / FFmpeg Enhanced RTMP v2，`Opus` FourCC 或 legacy FLV `sound_format == 13`）。
 
 ### 3. 1 对 N 拉流播放（同时支持 RTMP 与 RTSP）
 
@@ -140,7 +140,7 @@ OBS 推流后，同一路流可通过不同协议被任意数量观众拉取（H
 # RTMP 播放（OBS 推流协议）
 ffplay -fflags nobuffer -flags low_delay rtmp://<server-ip>:1935/live/cam1
 
-# RTSP 播放（跨协议桥接，RTMP -> RTP/H.264 + AAC）
+# RTSP 播放（跨协议桥接，RTMP -> RTP/H.264 + AAC/Opus）
 ffplay -fflags nobuffer -flags low_delay -rtsp_transport tcp rtsp://<server-ip>:8554/live/cam1
 
 # 探测流信息
@@ -180,11 +180,22 @@ OBS 推流到 `rtmp://<server-ip>:1935/live`、Stream Key `cam1` 后，RelayMana
 ### 5. 跨协议 RTMP <-> RTSP 示例
 
 - **RTMP 推流 -> RTSP 主动推送**：OBS 推 RTMP，`--push "/live/*=rtsp://127.0.0.1:8555/live/{stream_name}"`，
-  下游 RTSP 服务器直接接收标准 RTP/H.264 + RFC 3640 AAC。
+  下游 RTSP 服务器直接接收标准 RTP/H.264 + RFC 3640 AAC 或 RFC 7587 Opus（`a=rtpmap:97 opus/48000/2`）。
 - **RTSP 推流 -> RTMP 主动推送**：`ffmpeg -re -i input.mp4 -c copy -rtsp_transport tcp -f rtsp rtsp://127.0.0.1:8554/live/cam1`，
-  `--push "/live/*=rtmp://127.0.0.1:1936/live/{stream_name}"`，下游 RTMP 服务器收到 FLV/AVC/AAC 序列头与媒体帧。
+  `--push "/live/*=rtmp://127.0.0.1:1936/live/{stream_name}"`，下游 RTMP 服务器收到 FLV/AVC/AAC 序列头与媒体帧；
+  Opus 音频会转换为 Enhanced RTMP `0x90 "Opus" OpusHead` 序列头 + `0x91 "Opus"` 编码帧。
 - **RTMP 拉流源（Pull Source）**：`--pull "/rehost/cam1=rtmp://upstream:1935/live/cam1"`，
   将远端 RTMP 流拉入本地 Hub 并重新发布到 `/rehost/cam1`（可再被 RTSP/RTMP 观众拉取）。
+
+### 6. Opus 音频支持
+
+- **RTMP（OBS 30+ / FFmpeg Enhanced RTMP v2）**：解析 `sound_format == 9` 的 FourCC 音频标签
+  `SequenceStart (0x90 "Opus" + OpusHead)`、`CodedFrames (0x91 "Opus" + raw)`、`SequenceEnd (0x92)`、
+  `MultichannelConfig (0x94)`（辅助配置，不会覆盖 `OpusHead`），同时兼容 legacy FLV `sound_format == 13`。
+- **RTSP（RFC 7587）**：`a=rtpmap:97 opus/48000/2`，`a=fmtp:97 minptime=10;useinbandfec=1;sprop-stereo=<0|1>`，
+  RTP 负载为裸 Opus 包（无额外头）、48 kHz 时戳、marker 位为 0。
+- **双向跨协议桥接**：RTMP(Opus) <-> RTSP(RFC 7587 Opus) 自动完成 `OpusHead`/RTP 裸负载互转与
+  时间戳换算（48 kHz），RTMP/RTSP 同协议热路径保持零拷贝。
 
 ## FFmpeg 推流 / 拉流 / 中继示例
 

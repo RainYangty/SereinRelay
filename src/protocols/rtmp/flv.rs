@@ -43,8 +43,14 @@ pub struct FlvAudioInfo {
     pub sound_format: u8,
     /// Normalized codec identifier.
     pub codec: CodecKind,
-    /// True for AAC `AudioSpecificConfig` packets.
+    /// True for codec configuration packets (`AAC` `AudioSpecificConfig`,
+    /// Enhanced RTMP `SequenceStart` / `MultichannelConfig`).
     pub is_config: bool,
+    /// True when the payload uses the Enhanced RTMP FourCC audio layout.
+    pub is_enhanced: bool,
+    /// Codec-specific packet type (`0` = SequenceStart / AAC sequence header,
+    /// `1` = CodedFrames / raw, `2` = SequenceEnd, `4` = MultichannelConfig).
+    pub packet_type: u8,
     /// Byte offset where codec data begins inside the original payload.
     pub data_offset: usize,
     /// Sample rate advertised by the FLV audio header.
@@ -188,9 +194,18 @@ fn parse_enhanced_video(payload: &[u8]) -> Option<FlvVideoInfo> {
 }
 
 /// Parse an FLV audio tag payload (RTMP message type 8).
+///
+/// Supports legacy FLV audio (`sound_format == 10` AAC, `sound_format == 13`
+/// Opus, ...) and Enhanced RTMP FourCC audio (`sound_format == 9`, e.g.
+/// `[0x90, b'O', b'p', b'u', b's', OpusHead...]`).
 pub fn parse_audio_tag(payload: &[u8]) -> Option<FlvAudioInfo> {
     let first = *payload.first()?;
     let sound_format = (first >> 4) & 0x0F;
+
+    if sound_format == 9 {
+        return parse_enhanced_audio(payload);
+    }
+
     let sound_rate_idx = (first >> 2) & 0x03;
     let channels = if first & 0x01 != 0 { 2 } else { 1 };
     let sample_rate = match sound_rate_idx {
@@ -200,24 +215,52 @@ pub fn parse_audio_tag(payload: &[u8]) -> Option<FlvAudioInfo> {
         _ => 44_100,
     };
 
-    let (codec, is_config, data_offset) = match sound_format {
-        2 | 14 => (CodecKind::Unknown("mp3".to_string()), false, 1),
-        7 => (CodecKind::Pcma, false, 1),
-        8 => (CodecKind::Pcmu, false, 1),
+    let (codec, is_config, packet_type, data_offset, sample_rate) = match sound_format {
+        2 | 14 => (
+            CodecKind::Unknown("mp3".to_string()),
+            false,
+            1,
+            1,
+            sample_rate,
+        ),
+        7 => (CodecKind::Pcma, false, 1, 1, sample_rate),
+        8 => (CodecKind::Pcmu, false, 1, 1, sample_rate),
         10 => {
             if payload.len() < 2 {
                 return None;
             }
             let aac_packet_type = payload[1];
-            (CodecKind::Aac, aac_packet_type == 0, 2)
+            (
+                CodecKind::Aac,
+                aac_packet_type == 0,
+                aac_packet_type,
+                2,
+                sample_rate,
+            )
         }
-        11 => (CodecKind::Unknown("speex".to_string()), false, 1),
-        13 => (CodecKind::Opus, false, 1),
-        0 | 3 => (CodecKind::Unknown("pcm".to_string()), false, 1),
+        11 => (
+            CodecKind::Unknown("speex".to_string()),
+            false,
+            1,
+            1,
+            sample_rate,
+        ),
+        // Legacy FLV Opus (`sound_format == 13`): the audio header carries no
+        // packet-type byte; every tag is a raw Opus packet at 48 kHz.
+        13 => (CodecKind::Opus, false, 1, 1, 48_000),
+        0 | 3 => (
+            CodecKind::Unknown("pcm".to_string()),
+            false,
+            1,
+            1,
+            sample_rate,
+        ),
         other => (
             CodecKind::Unknown(format!("flv_audio_{other}")),
             false,
             1,
+            1,
+            sample_rate,
         ),
     };
 
@@ -225,10 +268,91 @@ pub fn parse_audio_tag(payload: &[u8]) -> Option<FlvAudioInfo> {
         sound_format,
         codec,
         is_config,
+        is_enhanced: false,
+        packet_type,
         data_offset,
         sample_rate,
         channels,
     })
+}
+
+fn parse_enhanced_audio(payload: &[u8]) -> Option<FlvAudioInfo> {
+    if payload.len() < 5 {
+        return None;
+    }
+    let first = payload[0];
+    let packet_type = first & 0x0F;
+    let fourcc = &payload[1..5];
+    let codec = match fourcc {
+        b"Opus" => CodecKind::Opus,
+        b"mp4a" => CodecKind::Aac,
+        other => CodecKind::Unknown(String::from_utf8_lossy(other).to_string()),
+    };
+
+    Some(FlvAudioInfo {
+        sound_format: 9,
+        codec,
+        is_config: matches!(packet_type, 0 | 4),
+        is_enhanced: true,
+        packet_type,
+        data_offset: 5,
+        sample_rate: 48_000,
+        channels: 2,
+    })
+}
+
+/// Parsed RFC 7845 `OpusHead` configuration record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpusConfig {
+    /// Channel count (`1..=255`).
+    pub channels: u8,
+    /// Number of samples to discard at the start of the stream.
+    pub pre_skip: u16,
+    /// Original input sample rate in Hz (informational).
+    pub input_sample_rate: u32,
+}
+
+/// Parse an RFC 7845 `OpusHead` identification header.
+///
+/// Requires at least 19 bytes (`channel_mapping_family == 0` layout), the
+/// `OpusHead` magic, version `1`, and a non-zero channel count.
+pub fn parse_opus_head(data: &[u8]) -> Option<OpusConfig> {
+    if data.len() < 19 {
+        return None;
+    }
+    if &data[0..8] != b"OpusHead" {
+        return None;
+    }
+    let version = data[8];
+    if version != 1 {
+        return None;
+    }
+    let channels = data[9];
+    if channels == 0 {
+        return None;
+    }
+    let pre_skip = u16::from_le_bytes([data[10], data[11]]);
+    let input_sample_rate = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+    Some(OpusConfig {
+        channels,
+        pre_skip,
+        input_sample_rate,
+    })
+}
+
+/// Build a standard 19-byte RFC 7845 `OpusHead` identification header
+/// (`pre_skip = 312`, `output_gain = 0`, `channel_mapping_family = 0`).
+pub fn build_opus_head(channels: u8, input_sample_rate: u32) -> Vec<u8> {
+    let channels = channels.max(1);
+    let mut out = Vec::with_capacity(19);
+    out.extend_from_slice(b"OpusHead");
+    out.push(1); // version
+    out.push(channels);
+    out.extend_from_slice(&312u16.to_le_bytes()); // pre_skip
+    out.extend_from_slice(&input_sample_rate.to_le_bytes());
+    out.extend_from_slice(&0i16.to_le_bytes()); // output_gain
+    out.push(0); // channel_mapping_family
+    out
 }
 
 /// Parse an `AVCDecoderConfigurationRecord`.
@@ -584,6 +708,35 @@ pub fn track_info_from_aac_asc(track_id: u8, asc: &[u8]) -> Option<TrackInfo> {
     })
 }
 
+/// Build a [`TrackInfo`] for Opus from an RFC 7845 `OpusHead`, with `fmtp`
+/// populated for `synthesize_sdp` (RFC 7587).
+///
+/// RFC 7587 always uses a 48000 Hz clock and `opus/48000/2` in `rtpmap`;
+/// `sprop-stereo` reflects the actual channel layout (`1` for stereo and
+/// above, `0` for mono).
+pub fn track_info_from_opus_head(track_id: u8, opus_head: &[u8]) -> Option<TrackInfo> {
+    let config = parse_opus_head(opus_head)?;
+    let stereo = if config.channels >= 2 { 1 } else { 0 };
+    let fmtp = format!("minptime=10;useinbandfec=1;sprop-stereo={stereo}");
+
+    Some(TrackInfo {
+        track_id,
+        media_kind: MediaKind::Audio,
+        codec: CodecKind::Opus,
+        payload_type: 97,
+        clock_rate: 48_000,
+        channels: Some(2),
+        control: format!("trackID={track_id}"),
+        fmtp: Some(fmtp),
+        codec_config: Some(opus_head.to_vec()),
+    })
+}
+
+/// Alias for [`track_info_from_opus_head`].
+pub fn build_opus_track(track_id: u8, opus_head: &[u8]) -> Option<TrackInfo> {
+    track_info_from_opus_head(track_id, opus_head)
+}
+
 /// Alias for [`track_info_from_avcc`].
 pub fn build_h264_track(track_id: u8, avcc: &[u8]) -> Option<TrackInfo> {
     track_info_from_avcc(track_id, avcc)
@@ -760,6 +913,164 @@ mod tests {
         assert_eq!(info.channels, 2);
 
         assert!(parse_audio_tag(&[]).is_none());
+    }
+
+    #[test]
+    fn enhanced_rtmp_audio_and_legacy_opus_tags() {
+        let head = build_opus_head(2, 48_000);
+
+        // Enhanced RTMP SequenceStart: [0x90, "Opus", OpusHead...].
+        let mut payload = vec![0x90, b'O', b'p', b'u', b's'];
+        payload.extend_from_slice(&head);
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.sound_format, 9);
+        assert_eq!(info.codec, CodecKind::Opus);
+        assert!(info.is_enhanced);
+        assert_eq!(info.packet_type, 0);
+        assert!(info.is_config);
+        assert_eq!(info.data_offset, 5);
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.data(&payload), head.as_slice());
+        assert!(parse_opus_head(info.data(&payload)).is_some());
+
+        // Enhanced RTMP MultichannelConfig (auxiliary config metadata).
+        let payload = [0x94, b'O', b'p', b'u', b's', 0x00, 0x02];
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.codec, CodecKind::Opus);
+        assert!(info.is_enhanced);
+        assert_eq!(info.packet_type, 4);
+        assert!(info.is_config);
+        assert_eq!(info.data(&payload), &[0x00, 0x02]);
+
+        // Enhanced RTMP CodedFrames.
+        let payload = [0x91, b'O', b'p', b'u', b's', 0xF8, 0xFF, 0xFE];
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.codec, CodecKind::Opus);
+        assert!(info.is_enhanced);
+        assert_eq!(info.packet_type, 1);
+        assert!(!info.is_config);
+        assert_eq!(info.data(&payload), &[0xF8, 0xFF, 0xFE]);
+
+        // Enhanced RTMP SequenceEnd.
+        let payload = [0x92, b'O', b'p', b'u', b's'];
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.codec, CodecKind::Opus);
+        assert_eq!(info.packet_type, 2);
+        assert!(!info.is_config);
+        assert!(info.data(&payload).is_empty());
+
+        // Bonus mp4a FourCC maps to AAC.
+        let payload = [0x90, b'm', b'p', b'4', b'a', 0x12, 0x10];
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.codec, CodecKind::Aac);
+        assert!(info.is_config);
+        assert_eq!(info.packet_type, 0);
+
+        // Unsupported FourCCs fall back to Unknown.
+        let payload = [0x91, b'f', b'L', b'a', b'C', 0x00];
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.codec, CodecKind::Unknown("fLaC".to_string()));
+        let payload = [0x91, b'.', b'm', b'p', b'3', 0x00];
+        assert_eq!(
+            parse_audio_tag(&payload).unwrap().codec,
+            CodecKind::Unknown(".mp3".to_string())
+        );
+        let payload = [0x91, b'a', b'c', b'-', b'3', 0x00];
+        assert_eq!(
+            parse_audio_tag(&payload).unwrap().codec,
+            CodecKind::Unknown("ac-3".to_string())
+        );
+
+        // Truncated enhanced tag is rejected.
+        assert!(parse_audio_tag(&[0x90, b'O', b'p', b'u']).is_none());
+
+        // Legacy FLV Opus (sound_format == 13).
+        let payload = [0xD0, 0xF8, 0xFF, 0xFE];
+        let info = parse_audio_tag(&payload).unwrap();
+        assert_eq!(info.sound_format, 13);
+        assert_eq!(info.codec, CodecKind::Opus);
+        assert!(!info.is_enhanced);
+        assert_eq!(info.packet_type, 1);
+        assert!(!info.is_config);
+        assert_eq!(info.data_offset, 1);
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(info.data(&payload), &[0xF8, 0xFF, 0xFE]);
+    }
+
+    #[test]
+    fn opus_head_and_track_info_sdp_round_trip() {
+        let head = build_opus_head(2, 48_000);
+        assert_eq!(head.len(), 19);
+        assert_eq!(&head[0..8], b"OpusHead");
+        assert_eq!(head[8], 1);
+        assert_eq!(head[9], 2);
+        assert_eq!(u16::from_le_bytes([head[10], head[11]]), 312);
+        assert_eq!(
+            u32::from_le_bytes([head[12], head[13], head[14], head[15]]),
+            48_000
+        );
+        assert_eq!(i16::from_le_bytes([head[16], head[17]]), 0);
+        assert_eq!(head[18], 0);
+
+        let cfg = parse_opus_head(&head).unwrap();
+        assert_eq!(cfg.channels, 2);
+        assert_eq!(cfg.pre_skip, 312);
+        assert_eq!(cfg.input_sample_rate, 48_000);
+
+        // Mono header keeps 48 kHz clock and sets sprop-stereo=0.
+        let mono = build_opus_head(1, 48_000);
+        let mono_track = track_info_from_opus_head(1, &mono).unwrap();
+        assert_eq!(mono_track.codec, CodecKind::Opus);
+        assert_eq!(mono_track.clock_rate, 48_000);
+        assert_eq!(mono_track.channels, Some(2));
+        assert_eq!(
+            mono_track.fmtp.as_deref(),
+            Some("minptime=10;useinbandfec=1;sprop-stereo=0")
+        );
+
+        // Invalid inputs.
+        assert!(parse_opus_head(&head[..18]).is_none());
+        let mut bad = head.clone();
+        bad[0] = b'X';
+        assert!(parse_opus_head(&bad).is_none());
+        let mut bad = head.clone();
+        bad[8] = 2;
+        assert!(parse_opus_head(&bad).is_none());
+        let mut bad = head.clone();
+        bad[9] = 0;
+        assert!(parse_opus_head(&bad).is_none());
+        assert!(track_info_from_opus_head(1, &bad).is_none());
+
+        // TrackInfo + SDP synthesis round-trip through the SDP parser.
+        let track = track_info_from_opus_head(1, &head).unwrap();
+        assert_eq!(track.media_kind, MediaKind::Audio);
+        assert_eq!(track.payload_type, 97);
+        assert_eq!(track.clock_rate, 48_000);
+        assert_eq!(track.channels, Some(2));
+        assert_eq!(
+            track.fmtp.as_deref(),
+            Some("minptime=10;useinbandfec=1;sprop-stereo=1")
+        );
+        assert_eq!(track.codec_config.as_deref(), Some(head.as_slice()));
+
+        let sdp = synthesize_sdp(&descriptor(vec![track]));
+        assert!(sdp.contains("m=audio 0 RTP/AVP 97\r\n"));
+        assert!(sdp.contains("a=rtpmap:97 opus/48000/2\r\n"));
+        assert!(sdp.contains("a=fmtp:97 minptime=10;useinbandfec=1;sprop-stereo=1\r\n"));
+        let parsed = crate::protocols::rtsp::sdp::parse_sdp(&sdp);
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].codec, CodecKind::Opus);
+        assert_eq!(parsed.tracks[0].payload_type, 97);
+        assert_eq!(parsed.tracks[0].clock_rate, 48_000);
+        assert_eq!(parsed.tracks[0].channels, Some(2));
+        assert_eq!(
+            parsed.tracks[0].fmtp.as_deref(),
+            Some("minptime=10;useinbandfec=1;sprop-stereo=1")
+        );
+
+        // Alias.
+        assert!(build_opus_track(1, &head).is_some());
     }
 
     #[test]

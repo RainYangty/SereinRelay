@@ -31,8 +31,8 @@ use super::chunk::{
     MSG_VIDEO, MSG_WINDOW_ACK_SIZE,
 };
 use super::flv::{
-    parse_audio_tag, parse_video_tag, track_info_from_aac_asc, track_info_from_avcc,
-    track_info_from_hvcc,
+    build_opus_head, parse_audio_tag, parse_opus_head, parse_video_tag, track_info_from_aac_asc,
+    track_info_from_avcc, track_info_from_hvcc, track_info_from_opus_head,
 };
 use crate::config::{normalize_stream_path, RtmpConfig};
 use crate::core::hub::{HubError, PublishHandle, StreamHub};
@@ -352,6 +352,7 @@ pub(crate) struct PublishSession {
     video_config: Option<Vec<u8>>,
     video_codec: Option<CodecKind>,
     audio_config: Option<Vec<u8>>,
+    audio_codec: Option<CodecKind>,
     metadata: Option<Vec<u8>>,
     pending_configs: Vec<MediaPacket>,
     pending_frames: Vec<MediaPacket>,
@@ -384,6 +385,7 @@ impl PublishSession {
             video_config: None,
             video_codec: None,
             audio_config: None,
+            audio_codec: None,
             metadata: None,
             pending_configs: Vec::new(),
             pending_frames: Vec::new(),
@@ -517,19 +519,49 @@ impl PublishSession {
         }
 
         if let Some(config) = &self.audio_config {
-            if let Some(track) = track_info_from_aac_asc(1, config) {
-                tracks.push(track);
+            match self
+                .audio_codec
+                .as_ref()
+                .or(self.seen_audio_codec.as_ref())
+            {
+                Some(CodecKind::Opus) => {
+                    if let Some(track) = track_info_from_opus_head(1, config) {
+                        tracks.push(track);
+                    }
+                }
+                Some(CodecKind::Aac) => {
+                    if let Some(track) = track_info_from_aac_asc(1, config) {
+                        tracks.push(track);
+                    }
+                }
+                _ => {
+                    if let Some(track) = track_info_from_aac_asc(1, config) {
+                        tracks.push(track);
+                    } else if let Some(track) = track_info_from_opus_head(1, config) {
+                        tracks.push(track);
+                    }
+                }
             }
         } else if let Some(codec) = &self.seen_audio_codec {
-            if *codec == CodecKind::Aac {
-                tracks.push(generic_track(
-                    1,
-                    MediaKind::Audio,
-                    CodecKind::Aac,
-                    97,
-                    44_100,
-                    Some(2),
-                ));
+            match codec {
+                CodecKind::Aac => {
+                    tracks.push(generic_track(
+                        1,
+                        MediaKind::Audio,
+                        CodecKind::Aac,
+                        97,
+                        44_100,
+                        Some(2),
+                    ));
+                }
+                CodecKind::Opus => {
+                    // Fallback: synthesize a default stereo OpusHead.
+                    let head = build_opus_head(2, 48_000);
+                    if let Some(track) = track_info_from_opus_head(1, &head) {
+                        tracks.push(track);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -663,10 +695,45 @@ impl PublishSession {
         };
         self.seen_audio_codec = Some(info.codec.clone());
 
-        if info.codec == CodecKind::Aac && info.is_config {
+        if info.is_config {
+            // Enhanced RTMP `MultichannelConfig` (`0x94`) is auxiliary config
+            // metadata: never let it overwrite the stored `OpusHead` or the
+            // pending `SequenceStart` config packet.
+            if info.is_enhanced && info.packet_type == 4 {
+                if let Some(handle) = &self.handle {
+                    let packet = MediaPacket::new(
+                        1,
+                        PacketKind::RawAccessUnit,
+                        97,
+                        0,
+                        timestamp,
+                        false,
+                        false,
+                        true,
+                        payload.clone(),
+                    );
+                    handle.publish_packet(packet);
+                }
+                return Ok(());
+            }
+
             let data = info.data(payload);
-            if !data.is_empty() {
-                self.audio_config = Some(data.to_vec());
+            match info.codec {
+                CodecKind::Aac if info.packet_type == 0 => {
+                    if !data.is_empty() {
+                        self.audio_config = Some(data.to_vec());
+                        self.audio_codec = Some(CodecKind::Aac);
+                    }
+                }
+                CodecKind::Opus if info.packet_type == 0 => {
+                    // Enhanced RTMP `SequenceStart` carrying an RFC 7845
+                    // `OpusHead`.
+                    if parse_opus_head(data).is_some() {
+                        self.audio_config = Some(data.to_vec());
+                        self.audio_codec = Some(CodecKind::Opus);
+                    }
+                }
+                _ => {}
             }
             let packet = MediaPacket::new(
                 1,
@@ -680,6 +747,14 @@ impl PublishSession {
                 payload.clone(),
             );
             return self.publish_or_buffer_config(packet, hub);
+        }
+
+        // Legacy FLV Opus (`sound_format == 13`) has no `SequenceStart`; a
+        // synthesized default `OpusHead` lets the stream register immediately
+        // instead of waiting for the startup timeout.
+        if !info.is_enhanced && info.codec == CodecKind::Opus && self.audio_config.is_none() {
+            self.audio_config = Some(build_opus_head(info.channels.max(1), 48_000));
+            self.audio_codec = Some(CodecKind::Opus);
         }
 
         let packet = MediaPacket::new(
@@ -1163,10 +1238,29 @@ async fn handle_connect(
     .await;
     let _ = send_set_chunk_size(&ctx.writer, ctx.config.chunk_size, ctx.write_timeout).await;
 
-    let props = amf_object(vec![
-        ("fmsVer", amf_string("FMS/3,0,1,123")),
-        ("capabilities", Amf0Value::Number(31.0)),
-    ]);
+    let mut props = vec![
+        ("fmsVer".to_string(), amf_string("FMS/3,0,1,123")),
+        ("capabilities".to_string(), Amf0Value::Number(31.0)),
+    ];
+    // Enhanced RTMP (OBS 30+ / FFmpeg E-RTMP v2): only advertise the
+    // `fourCcList` when the client requested it, keeping legacy connect
+    // replies byte-for-byte compatible.
+    if command_object
+        .and_then(|obj| obj.get_prop("fourCcList"))
+        .is_some()
+    {
+        let fourccs = ["avc1", "hvc1", "av01", "vp09", "Opus", "mp4a"];
+        props.push((
+            "fourCcList".to_string(),
+            Amf0Value::StrictArray(
+                fourccs
+                    .iter()
+                    .map(|cc| amf_string(cc))
+                    .collect(),
+            ),
+        ));
+    }
+    let props = Amf0Value::Object(props);
     let info = amf_object(vec![
         ("level", amf_string("status")),
         ("code", amf_string("NetConnection.Connect.Success")),
@@ -2396,6 +2490,212 @@ mod tests {
         assert_eq!(payloads[0], video_cfg);
         assert_eq!(payloads[1], audio_cfg);
         assert_eq!(payloads[2], idr);
+
+        stop_server(shutdown_tx, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn obs_enhanced_rtmp_h264_opus_publish_builds_descriptor_and_sdp() {
+        let hub = Arc::new(StreamHub::new(HubConfig::default()));
+        let (addr, shutdown_tx, server_task) = start_server(test_config(), hub.clone()).await;
+
+        let mut client = TestClient::connect(addr).await;
+        client
+            .handshake_connect("live", "rtmp://127.0.0.1/live")
+            .await;
+        client.publish("opus1").await;
+
+        let opus_head = build_opus_head(2, 48_000);
+        let avcc = sample_avcc();
+        let video_cfg = avc_config_tag(&avcc);
+
+        let mut opus_seq_start = vec![0x90, b'O', b'p', b'u', b's'];
+        opus_seq_start.extend_from_slice(&opus_head);
+        let opus_seq_start = Bytes::from(opus_seq_start);
+        let opus_multichannel =
+            Bytes::from_static(&[0x94, b'O', b'p', b'u', b's', 0x00, 0x02]);
+        let raw_opus: &[u8] = &[0xF8, 0xFF, 0xFE];
+        let mut opus_coded = vec![0x91, b'O', b'p', b'u', b's'];
+        opus_coded.extend_from_slice(raw_opus);
+        let opus_coded = Bytes::from(opus_coded);
+
+        client
+            .send(&RtmpMessage {
+                csid: 6,
+                timestamp: 0,
+                msg_type_id: MSG_VIDEO,
+                msg_stream_id: 1,
+                payload: video_cfg.clone(),
+            })
+            .await;
+        client
+            .send(&RtmpMessage {
+                csid: 4,
+                timestamp: 0,
+                msg_type_id: MSG_AUDIO,
+                msg_stream_id: 1,
+                payload: opus_seq_start.clone(),
+            })
+            .await;
+        client
+            .send(&RtmpMessage {
+                csid: 4,
+                timestamp: 0,
+                msg_type_id: MSG_AUDIO,
+                msg_stream_id: 1,
+                payload: opus_multichannel.clone(),
+            })
+            .await;
+        client
+            .send(&RtmpMessage {
+                csid: 6,
+                timestamp: 0,
+                msg_type_id: MSG_VIDEO,
+                msg_stream_id: 1,
+                payload: idr_tag(),
+            })
+            .await;
+        client
+            .send(&RtmpMessage {
+                csid: 4,
+                timestamp: 40,
+                msg_type_id: MSG_AUDIO,
+                msg_stream_id: 1,
+                payload: opus_coded.clone(),
+            })
+            .await;
+
+        let descriptor = wait_for_descriptor(&hub, "/live/opus1", 4).await;
+        assert_eq!(descriptor.tracks.len(), 2);
+        assert_eq!(descriptor.tracks[0].codec, CodecKind::H264);
+
+        let audio = &descriptor.tracks[1];
+        assert_eq!(audio.track_id, 1);
+        assert_eq!(audio.media_kind, MediaKind::Audio);
+        assert_eq!(audio.codec, CodecKind::Opus);
+        assert_eq!(audio.clock_rate, 48_000);
+        assert_eq!(audio.channels, Some(2));
+        assert_eq!(audio.payload_type, 97);
+        assert_eq!(
+            audio.fmtp.as_deref(),
+            Some("minptime=10;useinbandfec=1;sprop-stereo=1")
+        );
+        // MultichannelConfig must not overwrite the stored SequenceStart head.
+        assert_eq!(audio.codec_config.as_deref(), Some(opus_head.as_slice()));
+        let cfg = parse_opus_head(audio.codec_config.as_deref().unwrap()).unwrap();
+        assert_eq!(cfg.channels, 2);
+        assert_eq!(cfg.input_sample_rate, 48_000);
+
+        let sdp = descriptor.raw_sdp.as_deref().unwrap();
+        assert!(sdp.contains("m=video 0 RTP/AVP 96\r\n"));
+        assert!(sdp.contains("m=audio 0 RTP/AVP 97\r\n"));
+        assert!(sdp.contains("a=rtpmap:97 opus/48000/2\r\n"));
+        assert!(sdp.contains("a=fmtp:97 minptime=10;useinbandfec=1;sprop-stereo=1\r\n"));
+
+        // The pending SequenceStart config packet was preserved (not replaced
+        // by the MultichannelConfig packet).
+        let mut sub = hub.subscribe("/live/opus1").unwrap();
+        let mut audio_config_seen = false;
+        for _ in 0..8 {
+            let Ok(Ok(pkt)) = tokio::time::timeout(Duration::from_millis(500), sub.recv()).await
+            else {
+                break;
+            };
+            if pkt.track_id == 1 && pkt.is_config {
+                assert_eq!(pkt.payload, opus_seq_start);
+                audio_config_seen = true;
+                break;
+            }
+        }
+        assert!(audio_config_seen, "Opus SequenceStart config must be preserved");
+
+        stop_server(shutdown_tx, server_task).await;
+    }
+
+    #[tokio::test]
+    async fn enhanced_rtmp_connect_advertises_fourcc_list_only_when_requested() {
+        let hub = Arc::new(StreamHub::new(HubConfig::default()));
+        let (addr, shutdown_tx, server_task) = start_server(test_config(), hub.clone()).await;
+
+        // Legacy client: no fourCcList in connect, no fourCcList in reply.
+        let mut legacy = TestClient::connect(addr).await;
+        legacy
+            .handshake_connect("live", "rtmp://127.0.0.1/live")
+            .await;
+
+        // Enhanced client: fourCcList present in connect, echoed capability in
+        // the _result properties object.
+        let mut enhanced = TestClient::connect(addr).await;
+        let connect = command_msg(
+            3,
+            0,
+            &[
+                amf_string("connect"),
+                Amf0Value::Number(1.0),
+                amf_object(vec![
+                    ("app", amf_string("live")),
+                    ("tcUrl", amf_string("rtmp://127.0.0.1/live")),
+                    ("objectEncoding", Amf0Value::Number(0.0)),
+                    (
+                        "fourCcList",
+                        Amf0Value::StrictArray(vec![
+                            amf_string("avc1"),
+                            amf_string("hvc1"),
+                            amf_string("Opus"),
+                        ]),
+                    ),
+                ]),
+            ],
+        );
+        enhanced.send(&connect).await;
+
+        let mut saw_result = false;
+        for _ in 0..12 {
+            let Some(msg) = enhanced.next_timeout(Duration::from_secs(2)).await else {
+                break;
+            };
+            if msg.msg_type_id != MSG_CMD_AMF0 {
+                continue;
+            }
+            let Ok(vals) = decode_amf0(&msg.payload) else {
+                continue;
+            };
+            if vals.first().and_then(Amf0Value::as_str) != Some("_result") {
+                continue;
+            }
+            // Connection success info remains fully compatible.
+            assert_eq!(
+                vals.get(3)
+                    .and_then(|info| info.get_prop("code"))
+                    .and_then(Amf0Value::as_str),
+                Some("NetConnection.Connect.Success")
+            );
+            let props = vals.get(2).expect("connect _result props");
+            assert_eq!(
+                props
+                    .get_prop("fmsVer")
+                    .and_then(Amf0Value::as_str),
+                Some("FMS/3,0,1,123")
+            );
+            let fourccs = props
+                .get_prop("fourCcList")
+                .and_then(|v| match v {
+                    Amf0Value::StrictArray(items) => Some(
+                        items
+                            .iter()
+                            .filter_map(Amf0Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .expect("fourCcList in connect _result");
+            assert!(fourccs.iter().any(|c| c == "Opus"));
+            assert!(fourccs.iter().any(|c| c == "avc1"));
+            saw_result = true;
+            break;
+        }
+        assert!(saw_result, "enhanced connect _result not received");
 
         stop_server(shutdown_tx, server_task).await;
     }
