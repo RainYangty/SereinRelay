@@ -985,7 +985,7 @@ fn config_example_json_is_valid() {
     assert_eq!(rule.source_pattern, "/live/*");
     assert!(rule.matches("/live/cam1"));
     assert!(!rule.matches("/other/cam1"));
-    assert_eq!(rule.targets.len(), 2);
+    assert_eq!(rule.targets.len(), 3);
     assert_eq!(
         rule.targets[0].resolve_url("/live/cam1"),
         "rtsp://127.0.0.1:8555/live/cam1"
@@ -994,8 +994,13 @@ fn config_example_json_is_valid() {
         rule.targets[1].resolve_url("/live/cam1"),
         "rtsp://127.0.0.1:8556/live/cam1"
     );
+    assert_eq!(
+        rule.targets[2].resolve_url("/live/cam1"),
+        "rtmp://127.0.0.1:1936/live/cam1"
+    );
     assert_eq!(rule.targets[0].transport, TransportPreference::Tcp);
     assert_eq!(rule.targets[1].transport, TransportPreference::Udp);
+    assert_eq!(rule.targets[2].transport, TransportPreference::Tcp);
 
     assert_eq!(config.relay.pull_sources.len(), 1);
     let pull = &config.relay.pull_sources[0];

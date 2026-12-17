@@ -11,6 +11,17 @@
     "socket_send_buf_bytes": 2097152,
     "publish_auth": null
   },
+  "rtmp": {
+    "enabled": true,
+    "listen_addr": "0.0.0.0:1935",
+    "chunk_size": 4096,
+    "tcp_nodelay": true,
+    "read_timeout_secs": 30,
+    "write_timeout_secs": 10,
+    "socket_recv_buf_bytes": 2097152,
+    "socket_send_buf_bytes": 2097152,
+    "publish_token": null
+  },
   "hub": {
     "ring_capacity": 256,
     "gop_cache": true,
@@ -35,6 +46,12 @@
           {
             "url": "rtsp://127.0.0.1:8556/live/{stream_name}",
             "transport": "udp",
+            "reconnect_initial_ms": 500,
+            "reconnect_max_ms": 10000
+          },
+          {
+            "url": "rtmp://127.0.0.1:1936/live/{stream_name}",
+            "transport": "tcp",
             "reconnect_initial_ms": 500,
             "reconnect_max_ms": 10000
           }

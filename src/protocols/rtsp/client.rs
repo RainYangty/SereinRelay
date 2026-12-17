@@ -33,6 +33,7 @@ use crate::core::media::{
     CodecKind, MediaPacket, PacketKind, ProtocolKind, StreamDescriptor, TrackInfo,
 };
 use crate::core::protocol::{BoxFuture, IngestSource, RelayError, RelayTarget};
+use crate::protocols::rtmp::bridge::FlvToRtpConverter;
 
 /// Interval between RTSP keepalive `GET_PARAMETER` requests on pull sessions.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -544,6 +545,9 @@ impl RtspPushTarget {
             mut cseq,
         } = conn;
         let streamed = true;
+        // RTMP/FLV raw access units are converted to RTP for the pushed RTSP
+        // session; native RTP packets keep the zero-copy fast path below.
+        let mut flv_to_rtp = FlvToRtpConverter::new(sub.descriptor());
 
         let outcome = loop {
             let mut shutdown_wait = shutdown.clone();
@@ -579,13 +583,35 @@ impl RtspPushTarget {
                 res = sub.recv() => {
                     match res {
                         Ok(pkt) => {
-                            if let Err(e) = push_forward(&transports, &mut writer, &pkt).await {
-                                break PushSessionOutcome::Failed {
-                                    streamed,
-                                    error: Some(format!("media write failed: {e}")),
-                                };
+                            if pkt.kind == PacketKind::RawAccessUnit {
+                                let rtp_packets = flv_to_rtp.convert(&pkt);
+                                let mut send_error = None;
+                                for rtp_pkt in &rtp_packets {
+                                    if let Err(e) =
+                                        push_forward(&transports, &mut writer, rtp_pkt).await
+                                    {
+                                        send_error = Some(e);
+                                        break;
+                                    }
+                                }
+                                if let Some(e) = send_error {
+                                    break PushSessionOutcome::Failed {
+                                        streamed,
+                                        error: Some(format!("media write failed: {e}")),
+                                    };
+                                }
+                                sub.record_delivered(&pkt);
+                            } else {
+                                if let Err(e) =
+                                    push_forward(&transports, &mut writer, &pkt).await
+                                {
+                                    break PushSessionOutcome::Failed {
+                                        streamed,
+                                        error: Some(format!("media write failed: {e}")),
+                                    };
+                                }
+                                sub.record_delivered(&pkt);
                             }
-                            sub.record_delivered(&pkt);
                         }
                         Err(SubscribeError::StreamClosed) => {
                             break PushSessionOutcome::StreamClosed;
@@ -827,6 +853,7 @@ impl RtspPullSource {
             ingest_protocol: ProtocolKind::Rtsp,
             raw_sdp: Some(sdp_text),
             tracks: parsed_sdp.tracks.clone(),
+            rtmp_metadata: None,
             created_at_unix_ms: StreamDescriptor::now_unix_ms(),
         };
         let codecs: HashMap<u8, CodecKind> = descriptor
@@ -1136,7 +1163,9 @@ a=control:streamid=0\r\n"
                 channels: None,
                 control: "streamid=0".to_string(),
                 fmtp: Some("packetization-mode=1".to_string()),
+                codec_config: None,
             }],
+            rtmp_metadata: None,
             created_at_unix_ms: 0,
         }
     }

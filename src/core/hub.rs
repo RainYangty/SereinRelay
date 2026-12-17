@@ -721,7 +721,9 @@ mod tests {
                 channels: None,
                 control: "trackID=0".to_string(),
                 fmtp: None,
+                codec_config: None,
             }],
+            rtmp_metadata: None,
             created_at_unix_ms: StreamDescriptor::now_unix_ms(),
         }
     }

@@ -27,6 +27,8 @@ pub enum ConfigError {
 pub struct Config {
     pub log_level: String,
     pub rtsp: RtspConfig,
+    #[serde(default)]
+    pub rtmp: RtmpConfig,
     pub hub: HubConfig,
     pub stats: StatsConfig,
     pub relay: RelayConfig,
@@ -37,6 +39,7 @@ impl Default for Config {
         Self {
             log_level: "info".to_string(),
             rtsp: RtspConfig::default(),
+            rtmp: RtmpConfig::default(),
             hub: HubConfig::default(),
             stats: StatsConfig::default(),
             relay: RelayConfig::default(),
@@ -99,6 +102,47 @@ impl Default for RtspConfig {
             socket_recv_buf_bytes: Some(2 * 1024 * 1024),
             socket_send_buf_bytes: Some(2 * 1024 * 1024),
             publish_auth: None,
+        }
+    }
+}
+
+/// RTMP (RTMP + Enhanced RTMP / HEVC) ingest/egress configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RtmpConfig {
+    /// Enable the RTMP listener / adapter.
+    pub enabled: bool,
+    /// TCP listen address for RTMP publishers (e.g. `"0.0.0.0:1935"`).
+    pub listen_addr: String,
+    /// Outgoing/incoming default RTMP chunk size.
+    pub chunk_size: u32,
+    /// Set `TCP_NODELAY` on accepted and dialed sockets.
+    pub tcp_nodelay: bool,
+    /// Socket read timeout in seconds.
+    pub read_timeout_secs: u64,
+    /// Socket write timeout in seconds.
+    pub write_timeout_secs: u64,
+    /// Optional socket receive buffer size in bytes.
+    pub socket_recv_buf_bytes: Option<usize>,
+    /// Optional socket send buffer size in bytes.
+    pub socket_send_buf_bytes: Option<usize>,
+    /// Optional publish token. When set, publishers must pass `?token=<val>`
+    /// (or `?key=<val>`) in the stream key / tcUrl.
+    pub publish_token: Option<String>,
+}
+
+impl Default for RtmpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_addr: "0.0.0.0:1935".to_string(),
+            chunk_size: 4096,
+            tcp_nodelay: true,
+            read_timeout_secs: 30,
+            write_timeout_secs: 10,
+            socket_recv_buf_bytes: Some(2 * 1024 * 1024),
+            socket_send_buf_bytes: Some(2 * 1024 * 1024),
+            publish_token: None,
         }
     }
 }
@@ -323,6 +367,8 @@ USAGE:
 OPTIONS:
     -c, --config <PATH>            Load JSON configuration from PATH
         --rtsp-listen <ADDR>       Override rtsp.listen_addr (e.g. 0.0.0.0:8554)
+        --rtmp-listen <ADDR>       Override rtmp.listen_addr; 'off' disables RTMP
+        --rtmp-token <TOKEN>       Require RTMP publishers to pass ?token=<TOKEN>
         --stats-listen <ADDR>      Override stats.listen_addr; 'off' disables stats
         --log-level <LEVEL>        trace | debug | info | warn | error
         --gop-cache <BOOL>         true | false  (enable GOP fast-start cache)
@@ -409,6 +455,18 @@ impl Config {
                 }
                 "--rtsp-listen" => {
                     config.rtsp.listen_addr = take_value(&mut i, &tok)?;
+                }
+                "--rtmp-listen" => {
+                    let v = take_value(&mut i, &tok)?;
+                    if v.eq_ignore_ascii_case("off") {
+                        config.rtmp.enabled = false;
+                    } else {
+                        config.rtmp.enabled = true;
+                        config.rtmp.listen_addr = v;
+                    }
+                }
+                "--rtmp-token" => {
+                    config.rtmp.publish_token = Some(take_value(&mut i, &tok)?);
                 }
                 "--stats-listen" => {
                     let v = take_value(&mut i, &tok)?;
@@ -687,6 +745,73 @@ mod tests {
         assert_eq!(cfg.hub.ring_capacity, 64);
         assert!(cfg.stats.enabled);
         assert_eq!(cfg.stats.listen_addr, "127.0.0.1:9999");
+    }
+
+    #[test]
+    fn rtmp_config_defaults_and_partial_json() {
+        let cfg = Config::default();
+        assert!(cfg.rtmp.enabled);
+        assert_eq!(cfg.rtmp.listen_addr, "0.0.0.0:1935");
+        assert_eq!(cfg.rtmp.chunk_size, 4096);
+        assert!(cfg.rtmp.tcp_nodelay);
+        assert_eq!(cfg.rtmp.read_timeout_secs, 30);
+        assert_eq!(cfg.rtmp.write_timeout_secs, 10);
+        assert_eq!(cfg.rtmp.socket_recv_buf_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(cfg.rtmp.socket_send_buf_bytes, Some(2 * 1024 * 1024));
+        assert_eq!(cfg.rtmp.publish_token, None);
+
+        // Existing/partial JSON without an `rtmp` object still parses.
+        let partial: Config = serde_json::from_str(r#"{"log_level":"info"}"#).unwrap();
+        assert_eq!(partial.rtmp, RtmpConfig::default());
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn cli_rtmp_flags() {
+        match Config::from_args([
+            "serein-relay",
+            "--rtmp-listen",
+            "127.0.0.1:1936",
+            "--rtmp-token",
+            "s3cret",
+        ])
+        .unwrap()
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.rtmp.enabled);
+                assert_eq!(cfg.rtmp.listen_addr, "127.0.0.1:1936");
+                assert_eq!(cfg.rtmp.publish_token.as_deref(), Some("s3cret"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match Config::from_args(["serein-relay", "--rtmp-listen=off"]).unwrap() {
+            CliAction::Run(cfg) => {
+                assert!(!cfg.rtmp.enabled);
+                assert_eq!(cfg.rtmp.listen_addr, "0.0.0.0:1935");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert!(matches!(
+            Config::from_args(["serein-relay", "--rtmp-listen"]),
+            Err(ConfigError::MissingValue(_))
+        ));
+        assert!(matches!(
+            Config::from_args(["serein-relay", "--rtmp-token"]),
+            Err(ConfigError::MissingValue(_))
+        ));
+
+        match Config::from_args(["serein-relay", "--help"]).unwrap() {
+            CliAction::PrintHelp(text) => {
+                assert!(text.contains("--rtmp-listen"));
+                assert!(text.contains("--rtmp-token"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ use tracing::{error, info};
 
 use serein_relay::config::{CliAction, Config};
 use serein_relay::logging::init_logging;
+use serein_relay::protocols::rtmp::{RtmpProtocolFactory, RtmpServer};
 use serein_relay::protocols::rtsp::{RtspProtocolFactory, RtspServer};
 use serein_relay::{
     IngestServer, ProtocolRegistry, RelayError, RelayManager, StatsServer, StreamHub,
@@ -46,11 +47,14 @@ async fn run(config: Config) -> ExitCode {
     let hub = Arc::new(StreamHub::new(config.hub.clone()));
     let registry = Arc::new(ProtocolRegistry::new());
     registry.register(Arc::new(RtspProtocolFactory::new(config.rtsp.clone())));
+    registry.register(Arc::new(RtmpProtocolFactory::new(config.rtmp.clone())));
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
         rtsp_enabled = config.rtsp.enabled,
         rtsp_listen = %config.rtsp.listen_addr,
+        rtmp_enabled = config.rtmp.enabled,
+        rtmp_listen = %config.rtmp.listen_addr,
         stats_enabled = config.stats.enabled,
         stats_listen = %config.stats.listen_addr,
         push_rules = config.relay.push_rules.len(),
@@ -83,6 +87,18 @@ async fn run(config: Config) -> ExitCode {
         });
     } else {
         info!("rtsp server disabled by configuration");
+    }
+
+    if config.rtmp.enabled {
+        let server = RtmpServer::new(config.rtmp.clone());
+        let hub = hub.clone();
+        let rx = shutdown_rx.clone();
+        services.spawn(async move {
+            let result = server.run(hub, rx).await;
+            ("rtmp-server", result)
+        });
+    } else {
+        info!("rtmp server disabled by configuration");
     }
 
     let manager = Arc::new(RelayManager::new(

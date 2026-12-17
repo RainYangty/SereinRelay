@@ -88,6 +88,7 @@ impl TrackBuilder {
                 channels,
                 control: String::new(),
                 fmtp: None,
+                codec_config: None,
             },
             saw_rtpmap: false,
         }
@@ -510,6 +511,7 @@ a=rtpmap:97 MPEG4-GENERIC/44100/2\r\n";
                     channels: None,
                     control: "trackID=0".to_string(),
                     fmtp: Some("packetization-mode=1".to_string()),
+                    codec_config: None,
                 },
                 TrackInfo {
                     track_id: 1,
@@ -520,8 +522,10 @@ a=rtpmap:97 MPEG4-GENERIC/44100/2\r\n";
                     channels: Some(2),
                     control: "trackID=1".to_string(),
                     fmtp: None,
+                    codec_config: None,
                 },
             ],
+            rtmp_metadata: None,
             created_at_unix_ms: 0,
         };
         let sdp = synthesize_sdp(&descriptor);
@@ -552,6 +556,7 @@ a=rtpmap:97 MPEG4-GENERIC/44100/2\r\n";
                 channels: None,
                 control: "trackID=0".to_string(),
                 fmtp: None,
+                codec_config: None,
             },
             TrackInfo {
                 track_id: 1,
@@ -562,6 +567,7 @@ a=rtpmap:97 MPEG4-GENERIC/44100/2\r\n";
                 channels: Some(2),
                 control: "trackID=1".to_string(),
                 fmtp: None,
+                codec_config: None,
             },
         ];
         assert_eq!(

@@ -28,6 +28,7 @@ use crate::config::{normalize_stream_path, RtspConfig};
 use crate::core::hub::{HubError, PublishHandle, StreamHub, SubscribeHandle};
 use crate::core::media::{CodecKind, MediaPacket, PacketKind, ProtocolKind, StreamDescriptor};
 use crate::core::protocol::{BoxFuture, IngestServer, RelayError};
+use crate::protocols::rtmp::bridge::FlvToRtpConverter;
 
 /// `Public` header advertised in response to `OPTIONS`.
 pub const PUBLIC_METHODS: &str =
@@ -708,6 +709,7 @@ async fn handle_announce(ctx: &ConnCtx, state: &mut SessionState, req: RtspReque
         ingest_protocol: ProtocolKind::Rtsp,
         raw_sdp: Some(sdp_text.to_string()),
         tracks: parsed.tracks,
+        rtmp_metadata: None,
         created_at_unix_ms: StreamDescriptor::now_unix_ms(),
     });
     state.stream_path = Some(path);
@@ -1118,6 +1120,9 @@ async fn run_egress(
     if start_rx.await.is_err() {
         return;
     }
+    // RTMP/FLV raw access units are converted to RTP for RTSP viewers; native
+    // RTP packets keep the zero-copy fast path below.
+    let mut flv_to_rtp = FlvToRtpConverter::new(sub.descriptor());
     loop {
         let pkt = tokio::select! {
             biased;
@@ -1138,6 +1143,50 @@ async fn run_egress(
         let Some(transport) = transports.get(&pkt.track_id) else {
             continue;
         };
+        if pkt.kind == PacketKind::RawAccessUnit {
+            let rtp_packets = flv_to_rtp.convert(&pkt);
+            if rtp_packets.is_empty() {
+                continue;
+            }
+            let mut sent = 0usize;
+            let mut failed = false;
+            for rtp_pkt in &rtp_packets {
+                let result: io::Result<()> = match transport {
+                    PlayTransport::Tcp { rtp_channel, .. } => {
+                        write_media_frame(
+                            &writer,
+                            *rtp_channel,
+                            &rtp_pkt.payload,
+                            write_timeout,
+                        )
+                        .await
+                    }
+                    PlayTransport::Udp {
+                        rtp_socket,
+                        peer_rtp,
+                        ..
+                    } => rtp_socket
+                        .send_to(&rtp_pkt.payload, *peer_rtp)
+                        .await
+                        .map(|_| ()),
+                };
+                match result {
+                    Ok(()) => sent += 1,
+                    Err(e) => {
+                        debug!(error = %e, "rtsp egress write failed");
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+            if sent > 0 {
+                sub.record_delivered(&pkt);
+            }
+            continue;
+        }
         let is_rtcp = pkt.kind == PacketKind::Rtcp;
         let result: io::Result<()> = match transport {
             PlayTransport::Tcp {
@@ -1452,7 +1501,9 @@ a=control:trackID=0\r\n";
                 channels: None,
                 control: "streamid=0".to_string(),
                 fmtp: None,
+                codec_config: None,
             }],
+            rtmp_metadata: None,
             created_at_unix_ms: 0,
         };
         let _publisher = hub.publish(descriptor).unwrap();
@@ -1511,7 +1562,9 @@ a=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n"
                 channels: None,
                 control: "trackID=0".to_string(),
                 fmtp: None,
+                codec_config: None,
             }],
+            rtmp_metadata: None,
             created_at_unix_ms: 0,
         };
         let publisher = hub.publish(descriptor).unwrap();
@@ -1716,7 +1769,9 @@ a=rtpmap:96 H264/90000\r\na=control:video\r\n"
                 channels: None,
                 control: "video".to_string(),
                 fmtp: None,
+                codec_config: None,
             }],
+            rtmp_metadata: None,
             created_at_unix_ms: 0,
         };
         let _publisher = hub.publish(descriptor).unwrap();

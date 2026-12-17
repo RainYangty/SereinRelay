@@ -22,10 +22,11 @@ pub mod relay;
 /// Lightweight HTTP stats/metrics server.
 pub mod stats;
 
+pub use protocols::rtmp;
 pub use protocols::rtsp;
 
 pub use config::{
-    normalize_stream_path, Config, ConfigError, HubConfig, RtspConfig, StatsConfig,
+    normalize_stream_path, Config, ConfigError, HubConfig, RtmpConfig, RtspConfig, StatsConfig,
 };
 pub use core::hub::{
     HubError, PublishHandle, StreamEvent, StreamHub, StreamSummary, SubscribeError,

@@ -112,6 +112,10 @@ pub struct TrackInfo {
     pub channels: Option<u8>,
     pub control: String,
     pub fmtp: Option<String>,
+    /// Raw codec configuration record (`AVCDecoderConfigurationRecord`,
+    /// `HEVCDecoderConfigurationRecord`, or `AudioSpecificConfig`).
+    #[serde(default)]
+    pub codec_config: Option<Vec<u8>>,
 }
 
 /// Description of a published stream, preserved across protocols.
@@ -122,6 +126,9 @@ pub struct StreamDescriptor {
     /// Raw SDP preserved for zero-loss RTSP -> RTSP relay.
     pub raw_sdp: Option<String>,
     pub tracks: Vec<TrackInfo>,
+    /// Raw AMF0 `onMetaData` message payload for passthrough to RTMP peers.
+    #[serde(default)]
+    pub rtmp_metadata: Option<Vec<u8>>,
     pub created_at_unix_ms: u64,
 }
 
@@ -157,6 +164,8 @@ pub struct MediaPacket {
     pub is_keyframe: bool,
     /// Codec configuration packet (SPS/PPS/VPS/AudioSpecificConfig).
     pub is_config: bool,
+    /// Composition time offset in milliseconds (for B-frames; usually 0).
+    pub cts_offset: i32,
     pub received_at: Instant,
     pub payload: Bytes,
 }
@@ -183,9 +192,16 @@ impl MediaPacket {
             marker,
             is_keyframe,
             is_config,
+            cts_offset: 0,
             received_at: Instant::now(),
             payload,
         }
+    }
+
+    /// Set the composition time offset (milliseconds) for this packet.
+    pub fn with_cts_offset(mut self, cts_offset: i32) -> Self {
+        self.cts_offset = cts_offset;
+        self
     }
 
     /// Payload length in bytes.

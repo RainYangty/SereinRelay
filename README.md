@@ -90,6 +90,102 @@ cargo build --release
 
 收到 `SIGINT`（Ctrl-C）或 `SIGTERM` 时，RTSP 服务、RelayManager、统计服务都会收到关闭信号并优雅退出；任一关键监听服务异常失败（如端口占用）时，其余服务会被联动关闭且进程以非零状态码退出。
 
+## OBS Studio 串流接入与多平台转发指南
+
+SereinRelay 内置 OBS 兼容的 RTMP 推流/播放服务器（RTMP v3 + Enhanced RTMP / HEVC）
+以及 RTSP/RTMP 跨协议桥接，可以让 OBS 只推一路流，同时服务 RTMP 观众、RTSP 观众和多个下游平台。
+
+### 1. OBS Studio 推流设置
+
+1. 打开 OBS -> **设置 (Settings)** -> **直播 (Stream)**。
+2. 服务 (Service) 选择 **自定义 (Custom...)**。
+3. 服务器 (Server) 填写：
+
+   ```
+   rtmp://<server-ip>:1935/live
+   ```
+
+4. 串流密钥 (Stream Key) 填写流名称，例如：
+
+   ```
+   cam1
+   ```
+
+   如果启用了 `rtmp.publish_token`（或使用 `--rtmp-token`），则填写：
+
+   ```
+   cam1?token=your-secret
+   ```
+
+5. 点击 **开始串流**。SereinRelay 会在本地发布路径 `/live/cam1`。
+
+### 2. 推荐的低延迟 OBS 编码设置
+
+OBS -> **设置** -> **输出 (Output)** -> **输出模式：高级 (Advanced)** -> **直播**：
+
+- 编码器：`x264`（或硬件编码 HEVC / NVENC、QSV、AMF 均可，SereinRelay 原生支持 Enhanced RTMP HEVC）。
+- 码率控制：`CBR`；码率按上行带宽与画质需求设置。
+- 关键帧间隔 (Keyframe Interval)：建议 `1-2s`（秒），越小首屏越快。
+- 预设 (Preset)：`veryfast` / `superfast`（延迟优先可选用 `ultrafast`）。
+- 调优 (Tune)：`zerolatency`（关键：关闭前瞻与 B 帧缓冲）。
+- 配置 (Profile)：`high` 或 `main`。
+- **B 帧 (B-frames)：`0`**（超低延迟场景务必关闭，避免重排延迟）。
+- 音频：AAC，44.1kHz / 48kHz，立体声即可。
+
+### 3. 1 对 N 拉流播放（同时支持 RTMP 与 RTSP）
+
+OBS 推流后，同一路流可通过不同协议被任意数量观众拉取（Hub 内零拷贝扇出）：
+
+```bash
+# RTMP 播放（OBS 推流协议）
+ffplay -fflags nobuffer -flags low_delay rtmp://<server-ip>:1935/live/cam1
+
+# RTSP 播放（跨协议桥接，RTMP -> RTP/H.264 + AAC）
+ffplay -fflags nobuffer -flags low_delay -rtsp_transport tcp rtsp://<server-ip>:8554/live/cam1
+
+# 探测流信息
+ffprobe -rtsp_transport tcp -show_streams rtsp://<server-ip>:8554/live/cam1
+```
+
+RTSP 拉流地址中的路径与 RTMP 保持一致（`/live/cam1`），无需额外配置。
+
+### 4. 主动多平台转发（1 对 N 推送）
+
+在 `config.example.json` 中配置通配符推送规则，把 `/live/*` 一路流同时推送到多个
+RTMP / RTSP 下游服务器：
+
+```json
+{
+  "source_pattern": "/live/*",
+  "targets": [
+    { "url": "rtsp://127.0.0.1:8555/live/{stream_name}", "transport": "tcp" },
+    { "url": "rtmp://127.0.0.1:1936/live/{stream_name}", "transport": "tcp" }
+  ]
+}
+```
+
+或通过命令行追加：
+
+```bash
+./target/release/serein-relay \
+  --rtmp-listen 0.0.0.0:1935 \
+  --push "/live/*=rtmp://cdn-a.example.com:1935/live/{stream_name}" \
+  --push "/live/*=rtmp://cdn-b.example.com:1935/live/{stream_name}" \
+  --push "/live/*=rtsp://127.0.0.1:8555/live/{stream_name}"
+```
+
+OBS 推流到 `rtmp://<server-ip>:1935/live`、Stream Key `cam1` 后，RelayManager 会自动建立
+到各个目标的 RTMP / RTSP 推流会话（断线自动指数退避重连）。
+
+### 5. 跨协议 RTMP <-> RTSP 示例
+
+- **RTMP 推流 -> RTSP 主动推送**：OBS 推 RTMP，`--push "/live/*=rtsp://127.0.0.1:8555/live/{stream_name}"`，
+  下游 RTSP 服务器直接接收标准 RTP/H.264 + RFC 3640 AAC。
+- **RTSP 推流 -> RTMP 主动推送**：`ffmpeg -re -i input.mp4 -c copy -rtsp_transport tcp -f rtsp rtsp://127.0.0.1:8554/live/cam1`，
+  `--push "/live/*=rtmp://127.0.0.1:1936/live/{stream_name}"`，下游 RTMP 服务器收到 FLV/AVC/AAC 序列头与媒体帧。
+- **RTMP 拉流源（Pull Source）**：`--pull "/rehost/cam1=rtmp://upstream:1935/live/cam1"`，
+  将远端 RTMP 流拉入本地 Hub 并重新发布到 `/rehost/cam1`（可再被 RTSP/RTMP 观众拉取）。
+
 ## FFmpeg 推流 / 拉流 / 中继示例
 
 ### 1. 推流到 SereinRelay
