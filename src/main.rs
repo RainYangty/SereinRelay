@@ -14,6 +14,7 @@ use serein_relay::config::{CliAction, Config};
 use serein_relay::logging::init_logging;
 use serein_relay::protocols::rtmp::{RtmpProtocolFactory, RtmpServer};
 use serein_relay::protocols::rtsp::{RtspProtocolFactory, RtspServer};
+use serein_relay::protocols::srt::{SrtProtocolFactory, SrtServer};
 use serein_relay::{
     IngestServer, ProtocolRegistry, RelayError, RelayManager, StatsServer, StreamHub,
 };
@@ -48,6 +49,7 @@ async fn run(config: Config) -> ExitCode {
     let registry = Arc::new(ProtocolRegistry::new());
     registry.register(Arc::new(RtspProtocolFactory::new(config.rtsp.clone())));
     registry.register(Arc::new(RtmpProtocolFactory::new(config.rtmp.clone())));
+    registry.register(Arc::new(SrtProtocolFactory::new(config.srt.clone())));
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -55,6 +57,9 @@ async fn run(config: Config) -> ExitCode {
         rtsp_listen = %config.rtsp.listen_addr,
         rtmp_enabled = config.rtmp.enabled,
         rtmp_listen = %config.rtmp.listen_addr,
+        srt_enabled = config.srt.enabled,
+        srt_listen = %config.srt.listen_addr,
+        srt_latency_ms = config.srt.latency_ms,
         stats_enabled = config.stats.enabled,
         stats_listen = %config.stats.listen_addr,
         push_rules = config.relay.push_rules.len(),
@@ -99,6 +104,18 @@ async fn run(config: Config) -> ExitCode {
         });
     } else {
         info!("rtmp server disabled by configuration");
+    }
+
+    if config.srt.enabled {
+        let server = SrtServer::new(config.srt.clone());
+        let hub = hub.clone();
+        let rx = shutdown_rx.clone();
+        services.spawn(async move {
+            let result = server.run(hub, rx).await;
+            ("srt-server", result)
+        });
+    } else {
+        info!("srt server disabled by configuration");
     }
 
     let manager = Arc::new(RelayManager::new(

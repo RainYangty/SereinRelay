@@ -8,15 +8,15 @@
 //! the [`crate::core::protocol::ProtocolRegistry`].
 //!
 //! - [`rtsp`]: RTSP ingest/egress (Task 2).
-//! - [`rtmp`]: RTMP adapter placeholder.
-//! - [`srt`]: SRT adapter placeholder.
+//! - [`rtmp`]: RTMP v3 + Enhanced RTMP/HEVC adapter.
+//! - [`srt`]: SRT (HSv5) server/client adapter, packet codec and MPEG-TS demuxer/muxer.
 //! - [`webrtc`]: WebRTC adapter placeholder.
 
 /// RTSP wire protocol adapter (Task 2).
 pub mod rtsp;
-/// RTMP adapter placeholder (future).
+/// RTMP v3 + Enhanced RTMP/HEVC adapter.
 pub mod rtmp;
-/// SRT adapter placeholder (future).
+/// SRT (HSv5) server/client adapter, packet codec and MPEG-TS demuxer/muxer.
 pub mod srt;
 /// WebRTC adapter placeholder (future).
 pub mod webrtc;

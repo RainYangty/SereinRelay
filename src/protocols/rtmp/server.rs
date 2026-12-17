@@ -1551,8 +1551,10 @@ async fn handle_play(
     }
 
     let mut converter = RtpToFlvConverter::new(&descriptor);
-    let initial_frames = if descriptor.ingest_protocol != ProtocolKind::Rtmp
-        || !ctx.hub.config().gop_cache
+    let initial_frames = if !matches!(
+        descriptor.ingest_protocol,
+        ProtocolKind::Rtmp | ProtocolKind::Srt
+    ) || !ctx.hub.config().gop_cache
     {
         converter.initial_config_frames()
     } else {

@@ -972,6 +972,13 @@ fn config_example_json_is_valid() {
     assert_eq!(config.rtsp.listen_addr, "0.0.0.0:8554");
     assert_eq!(config.rtsp.udp_port_range, (20000, 29999));
     assert!(config.rtsp.tcp_nodelay);
+    assert!(config.rtmp.enabled);
+    assert_eq!(config.rtmp.listen_addr, "0.0.0.0:1935");
+    assert!(config.srt.enabled);
+    assert_eq!(config.srt.listen_addr, "0.0.0.0:9000");
+    assert_eq!(config.srt.latency_ms, 120);
+    assert_eq!(config.srt.max_payload_size, 1316);
+    assert_eq!(config.srt.publish_token, None);
     assert_eq!(config.hub.ring_capacity, 256);
     assert!(config.hub.gop_cache);
     assert_eq!(config.hub.max_gop_cache_packets, 128);

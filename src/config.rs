@@ -29,6 +29,8 @@ pub struct Config {
     pub rtsp: RtspConfig,
     #[serde(default)]
     pub rtmp: RtmpConfig,
+    #[serde(default)]
+    pub srt: SrtConfig,
     pub hub: HubConfig,
     pub stats: StatsConfig,
     pub relay: RelayConfig,
@@ -40,6 +42,7 @@ impl Default for Config {
             log_level: "info".to_string(),
             rtsp: RtspConfig::default(),
             rtmp: RtmpConfig::default(),
+            srt: SrtConfig::default(),
             hub: HubConfig::default(),
             stats: StatsConfig::default(),
             relay: RelayConfig::default(),
@@ -142,6 +145,44 @@ impl Default for RtmpConfig {
             write_timeout_secs: 10,
             socket_recv_buf_bytes: Some(2 * 1024 * 1024),
             socket_send_buf_bytes: Some(2 * 1024 * 1024),
+            publish_token: None,
+        }
+    }
+}
+
+/// SRT (Secure Reliable Transport, HSv5) ingest/egress configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SrtConfig {
+    /// Enable the SRT listener / adapter.
+    pub enabled: bool,
+    /// UDP listen address for SRT publishers (e.g. `"0.0.0.0:9000"`).
+    pub listen_addr: String,
+    /// TSBPD / ARQ recovery latency budget in milliseconds.
+    pub latency_ms: u16,
+    /// Maximum SRT payload size in bytes (7 * 188-byte MPEG-TS packets).
+    pub max_payload_size: usize,
+    /// Dead-peer timeout in seconds.
+    pub read_timeout_secs: u64,
+    /// Optional UDP socket receive buffer size in bytes.
+    pub socket_recv_buf_bytes: Option<usize>,
+    /// Optional UDP socket send buffer size in bytes.
+    pub socket_send_buf_bytes: Option<usize>,
+    /// Optional publish token. Matched against the SRT StreamID `p=` / `t=` /
+    /// `token=` / `key=` fields or a `token=` query parameter.
+    pub publish_token: Option<String>,
+}
+
+impl Default for SrtConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_addr: "0.0.0.0:9000".to_string(),
+            latency_ms: 120,
+            max_payload_size: 1316,
+            read_timeout_secs: 15,
+            socket_recv_buf_bytes: Some(4 * 1024 * 1024),
+            socket_send_buf_bytes: Some(4 * 1024 * 1024),
             publish_token: None,
         }
     }
@@ -369,6 +410,9 @@ OPTIONS:
         --rtsp-listen <ADDR>       Override rtsp.listen_addr (e.g. 0.0.0.0:8554)
         --rtmp-listen <ADDR>       Override rtmp.listen_addr; 'off' disables RTMP
         --rtmp-token <TOKEN>       Require RTMP publishers to pass ?token=<TOKEN>
+        --srt-listen <ADDR>        Override srt.listen_addr; 'off' disables SRT
+        --srt-token <TOKEN>        Require SRT publishers to pass token=<TOKEN>
+        --srt-latency-ms <MS>      Override srt.latency_ms (TSBPD/ARQ budget)
         --stats-listen <ADDR>      Override stats.listen_addr; 'off' disables stats
         --log-level <LEVEL>        trace | debug | info | warn | error
         --gop-cache <BOOL>         true | false  (enable GOP fast-start cache)
@@ -467,6 +511,24 @@ impl Config {
                 }
                 "--rtmp-token" => {
                     config.rtmp.publish_token = Some(take_value(&mut i, &tok)?);
+                }
+                "--srt-listen" => {
+                    let v = take_value(&mut i, &tok)?;
+                    if v.eq_ignore_ascii_case("off") {
+                        config.srt.enabled = false;
+                    } else {
+                        config.srt.enabled = true;
+                        config.srt.listen_addr = v;
+                    }
+                }
+                "--srt-token" => {
+                    config.srt.publish_token = Some(take_value(&mut i, &tok)?);
+                }
+                "--srt-latency-ms" => {
+                    let v = take_value(&mut i, &tok)?;
+                    config.srt.latency_ms = v
+                        .parse::<u16>()
+                        .map_err(|_| ConfigError::InvalidArg(format!("--srt-latency-ms {v}")))?;
                 }
                 "--stats-listen" => {
                     let v = take_value(&mut i, &tok)?;
@@ -809,6 +871,93 @@ mod tests {
             CliAction::PrintHelp(text) => {
                 assert!(text.contains("--rtmp-listen"));
                 assert!(text.contains("--rtmp-token"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn srt_config_defaults_and_partial_json() {
+        let cfg = Config::default();
+        assert!(cfg.srt.enabled);
+        assert_eq!(cfg.srt.listen_addr, "0.0.0.0:9000");
+        assert_eq!(cfg.srt.latency_ms, 120);
+        assert_eq!(cfg.srt.max_payload_size, 1316);
+        assert_eq!(cfg.srt.read_timeout_secs, 15);
+        assert_eq!(cfg.srt.socket_recv_buf_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(cfg.srt.socket_send_buf_bytes, Some(4 * 1024 * 1024));
+        assert_eq!(cfg.srt.publish_token, None);
+
+        // Existing JSON configs without an `srt` object still parse.
+        let partial: Config = serde_json::from_str(r#"{"log_level":"info"}"#).unwrap();
+        assert_eq!(partial.srt, SrtConfig::default());
+
+        let custom: Config = serde_json::from_str(
+            r#"{"srt":{"enabled":false,"latency_ms":60,"publish_token":"tok"}}"#,
+        )
+        .unwrap();
+        assert!(!custom.srt.enabled);
+        assert_eq!(custom.srt.latency_ms, 60);
+        assert_eq!(custom.srt.publish_token.as_deref(), Some("tok"));
+        assert_eq!(custom.srt.max_payload_size, 1316);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(cfg, back);
+    }
+
+    #[test]
+    fn cli_srt_flags() {
+        match Config::from_args([
+            "serein-relay",
+            "--srt-listen",
+            "127.0.0.1:9001",
+            "--srt-token",
+            "s3cret",
+            "--srt-latency-ms",
+            "200",
+        ])
+        .unwrap()
+        {
+            CliAction::Run(cfg) => {
+                assert!(cfg.srt.enabled);
+                assert_eq!(cfg.srt.listen_addr, "127.0.0.1:9001");
+                assert_eq!(cfg.srt.publish_token.as_deref(), Some("s3cret"));
+                assert_eq!(cfg.srt.latency_ms, 200);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        match Config::from_args(["serein-relay", "--srt-listen=off"]).unwrap() {
+            CliAction::Run(cfg) => {
+                assert!(!cfg.srt.enabled);
+                assert_eq!(cfg.srt.listen_addr, "0.0.0.0:9000");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        assert!(matches!(
+            Config::from_args(["serein-relay", "--srt-latency-ms", "abc"]),
+            Err(ConfigError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            Config::from_args(["serein-relay", "--srt-listen"]),
+            Err(ConfigError::MissingValue(_))
+        ));
+        assert!(matches!(
+            Config::from_args(["serein-relay", "--srt-token"]),
+            Err(ConfigError::MissingValue(_))
+        ));
+        assert!(matches!(
+            Config::from_args(["serein-relay", "--srt-latency-ms"]),
+            Err(ConfigError::MissingValue(_))
+        ));
+
+        match Config::from_args(["serein-relay", "--help"]).unwrap() {
+            CliAction::PrintHelp(text) => {
+                assert!(text.contains("--srt-listen"));
+                assert!(text.contains("--srt-token"));
+                assert!(text.contains("--srt-latency-ms"));
             }
             other => panic!("unexpected: {other:?}"),
         }

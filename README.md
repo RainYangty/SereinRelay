@@ -25,7 +25,9 @@ SereinRelay 是一个超低延迟、多协议可扩展的媒体流中继服务�
 | `core::protocol::ProtocolRegistry` | 按 URL scheme（`rtsp://`、未来的 `rtmp://`、`srt://`、`webrtc://` 等）分发到已注册的工厂，新协议只需注册一个新 factory。 |
 | `core::protocol::{IngestServer, RelayTarget, IngestSource}` | 统一的服务端接入、主动推送、主动拉流 trait。 |
 | `protocols::rtsp` | 已完整实现的 RTSP 1.0 适配器：`RtspServer`（IngestServer）、`RtspPushTarget`（RelayTarget）、`RtspPullSource`（IngestSource）、`RtspProtocolFactory`。 |
-| `protocols::rtmp` / `srt` / `webrtc` | 预留扩展点（placeholder），后续实现对应 factory 并注册到 `ProtocolRegistry` 即可。 |
+| `protocols::rtmp` | 已实现的 RTMP v3 + Enhanced RTMP/HEVC 适配器：`RtmpServer`、`RtmpPushTarget`、`RtmpPullSource`、`RtmpProtocolFactory`。 |
+| `protocols::srt` | 已实现的 SRT HSv5 适配器：`SrtServer`、`SrtPushTarget`、`SrtPullSource`、`SrtProtocolFactory`、MPEG-TS 解复用/复用、HSv5 握手与 ARQ/NAK/TLPKTDROP。 |
+| `protocols::webrtc` | 预留扩展点（placeholder），后续实现对应 factory 并注册到 `ProtocolRegistry` 即可。 |
 | `relay::RelayManager` | 订阅 `StreamHub` 生命周期事件，执行 push rules、管理 pull source worker、事件丢失（Lagged）时与活跃流列表对账。 |
 | `stats::StatsServer` | 基于纯 `tokio::net::TcpListener` 的轻量 HTTP/1.1 JSON 统计接口，无额外 HTTP 依赖。 |
 
@@ -80,6 +82,11 @@ cargo build --release
 | --- | --- |
 | `-c, --config <PATH>` | 读取 JSON 配置文件（可被后续参数覆盖） |
 | `--rtsp-listen <ADDR>` | 覆盖 `rtsp.listen_addr`，例如 `0.0.0.0:8554` |
+| `--rtmp-listen <ADDR>` | 覆盖 `rtmp.listen_addr`；`off` 关闭 RTMP |
+| `--rtmp-token <TOKEN>` | 要求 RTMP 推流方携带 `?token=<TOKEN>` |
+| `--srt-listen <ADDR>` | 覆盖 `srt.listen_addr`；`off` 关闭 SRT，例如 `0.0.0.0:9000` |
+| `--srt-token <TOKEN>` | 要求 SRT 推流方在 StreamID 中携带 `p=<TOKEN>`（或 `token=`/`key=`） |
+| `--srt-latency-ms <MS>` | 覆盖 `srt.latency_ms`（TSBPD / ARQ 重传时延预算，默认 120） |
 | `--stats-listen <ADDR>` | 覆盖 `stats.listen_addr`；`off` 关闭统计服务 |
 | `--log-level <LEVEL>` | `trace` / `debug` / `info` / `warn` / `error` |
 | `--gop-cache <BOOL>` | 是否启用 GOP 快启缓存 |
@@ -197,6 +204,92 @@ OBS 推流到 `rtmp://<server-ip>:1935/live`、Stream Key `cam1` 后，RelayMana
 - **双向跨协议桥接**：RTMP(Opus) <-> RTSP(RFC 7587 Opus) 自动完成 `OpusHead`/RTP 裸负载互转与
   时间戳换算（48 kHz），RTMP/RTSP 同协议热路径保持零拷贝。
 
+## SRT 弱网低延迟推流指南（OBS Studio / FFmpeg）
+
+SereinRelay 内置纯 Rust 实现的 SRT v1.4/v1.5 (HSv5) 适配器（`SrtServer` /
+`SrtPushTarget` / `SrtPullSource` / `SrtProtocolFactory`）：单个 UDP 端口按
+socket ID 复用全部会话，支持 HSv5 Induction + Conclusion 握手、HSREQ/HSRSP
+扩展、OBS / SRT Access Control StreamID、MPEG-TS（H.264/H.265 + AAC/Opus）
+解复用与复用、立即 NAK 重传、周期 ACK、10ms ARQ 定时器以及 live TLPKTDROP，
+在弱网丢包场景下仍能保持稳定低延迟。
+
+### 1. OBS Studio SRT 推流设置
+
+1. 打开 OBS -> **设置 (Settings)** -> **直播 (Stream)**。
+2. 服务 (Service) 选择 **自定义 (Custom...)**。
+3. 服务器 (Server) 填写 OBS SRT URL：
+
+   ```
+   srt://<server-ip>:9000?streamid=#!::r=live/cam1,m=publish&latency=120000
+   ```
+
+   其中 `latency=120000` 为微秒（= 120ms，TSBPD/ARQ 预算；也兼容毫秒写法
+   `latency=120`）。如需开启发布鉴权（`srt.publish_token` 或 `--srt-token`），
+   在 StreamID 中追加 `,p=your-secret`：
+
+   ```
+   srt://<server-ip>:9000?streamid=#!::r=live/cam1,m=publish,p=your-secret&latency=120000
+   ```
+
+4. 点击 **开始串流**。SereinRelay 会在本地发布路径 `/live/cam1`，推流协议识别为
+   `srt`，并自动与 RTMP / RTSP 观众共享同一条零拷贝扇出流。
+5. 编码设置与 RTMP 超低延迟建议一致：`x264`/硬件编码、`CBR`、`zerolatency`、
+   **B 帧 = 0**、关键帧间隔 `1-2s`；音频支持 AAC 与 Opus（Opus-in-MPEG-TS）。
+
+FFmpeg 推流示例：
+
+```bash
+ffmpeg -re -i input.mp4 -c copy -f mpegts \
+  "srt://127.0.0.1:9000?streamid=#!::r=live/cam1,m=publish&latency=120"
+```
+
+### 2. SRT ↔ RTMP ↔ RTSP 三方互通
+
+同一路 SRT 推流可通过 RTMP、RTSP、SRT 任意协议被观众拉取（反之亦然）：
+
+```bash
+# SRT 推流 -> RTMP 播放
+ffplay -fflags nobuffer -flags low_delay rtmp://<server-ip>:1935/live/cam1
+
+# SRT 推流 -> RTSP 播放
+ffplay -fflags nobuffer -flags low_delay -rtsp_transport tcp rtsp://<server-ip>:8554/live/cam1
+
+# SRT 推流 -> SRT 播放（注意 m=request）
+ffplay -fflags nobuffer -flags low_delay \
+  "srt://<server-ip>:9000?streamid=#!::r=live/cam1,m=request&latency=120"
+
+# RTMP 推流 / RTSP 推流 -> SRT 播放（同一 StreamID 即可）
+ffplay -fflags nobuffer -flags low_delay \
+  "srt://<server-ip>:9000?streamid=#!::r=live/cam1,m=request"
+
+# SRT 主动推送中继：SRT 推流到本机后自动转发到下游 SRT 服务器
+./target/release/serein-relay \
+  --srt-listen 0.0.0.0:9000 \
+  --push "/live/*=srt://127.0.0.1:9001/live/{stream_name}"
+
+# SRT 主动拉流并重新发布（Pull Source / Rehost）
+./target/release/serein-relay \
+  --pull "/rehost/cam1=srt://upstream.example:9000/live/cam1"
+```
+
+说明：
+
+- SRT URL 支持 `srt://host:port?streamid=...&latency=...&passphrase=...&token=...`。
+- 省略 `streamid` 时，路径回退规则会把 `/live/cam1` 自动转换为
+  `#!::r=live/cam1,m=publish`（推流目标）或 `m=request`（拉流源）。
+- 服务器根据 `streamid` 的 `m=publish|request` 区分推流/拉流；`Auto`（缺省）时，
+  若流已存在则按拉流处理，否则按推流处理。
+- 发布 token 可通过 `--srt-token <TOKEN>` / `srt.publish_token` 配置，推流方需在
+  StreamID 中携带 `p=<TOKEN>`（或 `token=` / `key=` 查询参数）。
+
+### 3. SRT CLI 参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--srt-listen <ADDR>` | 覆盖 `srt.listen_addr`（默认 `0.0.0.0:9000`）；`off` 关闭 SRT 服务 |
+| `--srt-token <TOKEN>` | 要求 SRT 推流方携带 `p=<TOKEN>`，不匹配返回 `HS_REJ_BADSECRET` |
+| `--srt-latency-ms <MS>` | 覆盖 `srt.latency_ms`（TSBPD / ARQ 预算，默认 `120`） |
+
 ## FFmpeg 推流 / 拉流 / 中继示例
 
 ### 1. 推流到 SereinRelay
@@ -293,6 +386,8 @@ curl -s http://127.0.0.1:9090/streams
 完整示例见 [`config.example.json`](config.example.json)，包含：
 
 - RTSP 监听地址与 UDP 端口范围、TCP 调优、可选发布鉴权（`publish_auth`）
+- RTMP 监听地址、分块大小、`publish_token`
+- SRT 监听地址（`0.0.0.0:9000`）、`latency_ms`、`max_payload_size`、`publish_token`
 - 低延迟 Hub 调优：`ring_capacity`、`gop_cache`、`max_gop_cache_packets`、`max_packet_age_ms`
 - 通配符多目标推送规则（`"/live/*"` -> 两台下游 RTSP 服务器）
 - Pull source 示例
@@ -308,4 +403,4 @@ RUSTFLAGS="-D warnings" cargo check --offline --all-targets
 cargo test --offline
 ```
 
-集成测试位于 `tests/rtsp_relay_integration.rs`，覆盖：1 对 3 扇出与统计 API、通配符主动推送双目标、Pull source rehost、UDP/TCP 跨传输中继、慢观众隔离、示例配置解析等。
+集成测试位于 `tests/rtsp_relay_integration.rs`、`tests/rtmp_obs_integration.rs` 与 `tests/srt_relay_integration.rs`，覆盖：1 对 3 扇出与统计 API、通配符主动推送、Pull source rehost、UDP/TCP 跨传输中继、慢观众隔离、RTMP/RTSP/Opus 跨协议桥接、SRT HSv5 推拉流、RelayManager SRT 主动推送链、SRT <-> RTMP/RTSP 三方互通、NAK 丢包重传恢复、SRT 发布 token 鉴权与示例配置解析等。

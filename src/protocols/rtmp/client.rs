@@ -824,11 +824,15 @@ impl RtmpPushTarget {
 
         let descriptor = sub.descriptor().clone();
         let mut converter = RtpToFlvConverter::new(&descriptor);
-        // Send synthesized sequence headers for non-RTMP sources, or when the
+        // Send synthesized sequence headers for non-FLV sources, or when the
         // hub GOP cache is disabled (so downstream always gets configs).
-        // When an RTMP source has GOP cache enabled the cache already delivers
-        // the original config packets, so avoid duplicating them.
-        let initial_frames = if descriptor.ingest_protocol != ProtocolKind::Rtmp || !gop_cache {
+        // When an RTMP/SRT source has GOP cache enabled the cache already
+        // delivers the original config packets, so avoid duplicating them.
+        let initial_frames = if !matches!(
+            descriptor.ingest_protocol,
+            ProtocolKind::Rtmp | ProtocolKind::Srt
+        ) || !gop_cache
+        {
             converter.initial_config_frames()
         } else {
             Vec::new()
